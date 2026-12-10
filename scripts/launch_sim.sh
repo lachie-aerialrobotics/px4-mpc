@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Launch PX4 SITL with the Gazebo (gz) x500 model, plus QGroundControl on Windows.
+# Lives in px4-mpc/scripts/ (backed up in git); ~/px4_ws/launch_sim.sh is a symlink to it.
+# Usage: ~/px4_ws/launch_sim.sh [model]   (default: gz_x500)
+# From Windows/Claude: wt.exe -w new --title "PX4 SITL x500" wsl.exe -d Ubuntu-22.04 -- /home/lachie/px4_ws/launch_sim.sh
+# Stop with `shutdown` at the pxh> prompt (or Ctrl+C): Gazebo and this window close too.
+# Note: don't edit this file while a sim launched from it is running (bash reads scripts as it goes).
+
+source /opt/ros/humble/setup.bash
+
+PX4_DIR="$HOME/px4_ws/PX4-Autopilot-AAM"
+PX4_BUILD="$PX4_DIR/build/px4_sitl_default"
+QGC_EXE='C:\Program Files\QGroundControl\QGroundControl.exe'
+
+# Render Gazebo on the NVIDIA GPU instead of the integrated one (WSLg / d3d12).
+export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA
+
+# A PX4 that was killed leaves its socket and lock behind, and the next PX4 then refuses to start.
+if ! pgrep -x px4 >/dev/null; then
+    rm -f /tmp/px4-sock-* /tmp/px4_lock-*
+fi
+
+# Open QGroundControl on Windows unless it's already running.
+# Backgrounded: `cmd.exe /c start` does not return until QGC closes.
+if ! tasklist.exe /FI "IMAGENAME eq QGroundControl.exe" 2>/dev/null | grep -qi qgroundcontrol; then
+    (cd /mnt/c && cmd.exe /c start "" "$QGC_EXE" </dev/null >/dev/null 2>&1 &)
+fi
+
+stop_gazebo() {
+    pkill -f "^gz sim .*$PX4_DIR" 2>/dev/null
+    pkill -f "^gz sim -g" 2>/dev/null
+}
+
+# Helper running alongside PX4:
+# 1. WSL2 uses NAT networking, so PX4's default GCS link (localhost:14550) never reaches
+#    Windows. Once PX4 is up, add a MAVLink link aimed at the Windows host instead.
+#    (px4-mavlink returns 255 even when this works; check with `px4-listener telemetry_status`.)
+# 2. PX4's `shutdown` leaves Gazebo running, and `make` waits on Gazebo, so this window
+#    would never close. When PX4 exits, stop Gazebo.
+WIN_HOST=$(ip route show default | awk '{print $3}')
+STARTED_FLAG=$(mktemp -u /tmp/px4_sim_started.XXXXXX)
+(
+    for _ in $(seq 1 180); do
+        if [ -S /tmp/px4-sock-0 ] && pgrep -x px4 >/dev/null; then
+            touch "$STARTED_FLAG"
+            sleep 3
+            (cd "$PX4_BUILD" && ./bin/px4-mavlink start -x -u 14559 -r 4000000 -f -t "$WIN_HOST" -o 14550 >/dev/null 2>&1)
+            while pgrep -x px4 >/dev/null; do sleep 2; done
+            stop_gazebo
+            exit 0
+        fi
+        sleep 1
+    done
+) &
+
+cd "$PX4_DIR" || exit 1
+make px4_sitl "${1:-gz_x500}"
+status=$?
+stop_gazebo
+
+# Windows Terminal keeps the window open when the command fails. `make` reports a failure
+# even after a normal `shutdown`, so exit cleanly if PX4 actually ran: the window closes.
+# If PX4 never started, keep the failure so the error stays readable.
+if [ -e "$STARTED_FLAG" ]; then
+    rm -f "$STARTED_FLAG"
+    exit 0
+fi
+exit $status

@@ -16,6 +16,7 @@ Context for working on this repo inside the `~/px4_ws` ROS 2 workspace.
 ├── PX4-Autopilot-AAM/   # lachie-aerialrobotics/PX4-Autopilot-AAM (fork of PX4/PX4-Autopilot)
 └── src/
     └── px4-mpc/         # this repo: lachie-aerialrobotics/px4-mpc (fork of DISCOWER/px4-mpc)
+                         # scripts/launch_sim.sh <- symlinked as ~/px4_ws/launch_sim.sh
 ```
 
 PX4-Autopilot-AAM sits at the workspace root, not in `src/`: its root `package.xml`
@@ -31,7 +32,9 @@ would otherwise make colcon try to build the firmware.
 
 Use the gz **x500** (`gz_x500`), not the Gazebo Classic iris.
 
-Launch with `~/px4_ws/launch_sim.sh` (lives in the workspace root, not in any repo). It:
+Launch with `~/px4_ws/launch_sim.sh`, a symlink to this repo's `scripts/launch_sim.sh`
+(the script itself is version-controlled here). If the symlink is missing, recreate it:
+`ln -s src/px4-mpc/scripts/launch_sim.sh ~/px4_ws/launch_sim.sh` (run from `~/px4_ws`). It:
 - opens QGroundControl on Windows (`C:\Program Files\QGroundControl`) if it isn't running;
 - forces the NVIDIA GPU for Gazebo (`MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA`, also set in `~/.bashrc`);
 - clears a stale `/tmp/px4-sock-*` / `/tmp/px4_lock-*` left by a killed PX4 (otherwise the next PX4 won't start);
@@ -49,13 +52,14 @@ Gotchas:
 - Never put `;` in a `wt.exe` command line: Windows Terminal treats it as its own separator and
   spawns extra windows/tabs. Put multi-step commands in a script.
 - Close the extra terminal windows you open once done (the user asked for this); leave the user's own.
-- Don't edit `launch_sim.sh` while a sim started from it is running: bash reads scripts as it goes.
+- Don't edit `scripts/launch_sim.sh` while a sim started from it is running: bash reads scripts as it goes.
 - `px4-mavlink` client calls print into the PX4 window, not back to the caller, and can return 255
   on success. Check links with `build/px4_sitl_default/bin/px4-listener telemetry_status`
   (`heartbeat_type_gcs: True` means QGC is connected).
 - Don't `pkill -f "gz sim"` from a shell whose own command line contains that text: it kills itself.
   Use a bracket pattern like `pkill -f "[g]z sim"`.
 - If the sim is slow, check `nvidia-smi`: the user also runs ML training on this GPU.
+- QGC ignores a graceful `taskkill.exe /IM QGroundControl.exe`; close it with `taskkill.exe /F /IM QGroundControl.exe`.
 
 ## Packages in this repo
 
