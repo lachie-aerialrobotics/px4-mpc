@@ -68,18 +68,45 @@ Gotchas:
   tuning in `px4_mpc/config/`.
 - `mpc_msgs`: message definitions.
 
-## Not yet set up (as of 2026-12-10)
+## MPC demo (working as of 2026-12-10)
 
-`px4_mpc` will not build or run until these are in place:
+```bash
+~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh        # [--gui] to also show the Gazebo window
+~/px4_ws/src/px4-mpc/scripts/stop_mpc_demo.sh
+```
 
-- **px4_msgs**: generate from `PX4-Autopilot-AAM/msg` (the AAM fork may have custom
-  uORB messages), rather than cloning stock PX4/px4_msgs.
-- **px4_offboard**: listed as a dependency in `px4_mpc/package.xml`.
-- **acados** + `acados_template` Python package: https://docs.acados.org/installation/
-- **Micro XRCE-DDS Agent**: bridges PX4 SITL and ROS 2 topics.
-- `sudo rosdep init && rosdep update`: confirm with the user whether this was run.
+Opens one Windows Terminal window with tabs **Sim** (`launch_sim.sh --headless`), **XRCE Agent**
+(`run_xrce_agent.sh`) and **MPC** (`run_mpc.sh`: `ros2 launch px4_mpc mpc_quadrotor_launch.py` + RViz).
+Gazebo runs headless by default: with both Gazebo and RViz open, WSLg reported
+"Remote Desktop is not responding". The MPC only commands PX4 in Offboard mode: arm and take off
+(QGC, or `commander takeoff` at `pxh>`), then switch to Offboard. Move the target with the RViz
+interactive marker (it calls `/set_pose`).
 
-Build (once dependencies exist):
+Fixes made for this firmware (`sim-fixes-ign`, PX4 >= 1.16):
+- PX4 publishes versioned topics with a suffix: the MPC subscribes `/fmu/out/vehicle_status_v1`
+  (`/fmu/out/vehicle_status` exists but nothing publishes on it). Check `ros2 topic list` when
+  other topics look silent.
+- `mpc_quadrotor_launch.py`: `rviz_pos_marker` and px4_offboard's `visualizer` run with no
+  namespace, as RViz's config expects `/rviz_target_pose_marker` and `/px4_visualizer/...`.
+
+## Dependencies (installed 2026-12-10)
+
+- **px4_msgs** (`~/px4_ws/src/px4_msgs`): PX4/px4_msgs with `msg/` and `srv/` replaced by the
+  firmware's (`msg/*.msg` + `msg/versioned/*.msg`). Regenerate with `scripts/sync_px4_msgs.sh`
+  after changing firmware branch or messages, then rebuild px4_msgs (~4 min).
+- **px4_offboard** (`~/px4_ws/src/px4-offboard`): Jaeyoung-Lim/px4-offboard, for the RViz visualizer.
+- **acados v0.4.5** built in `~/acados`, `acados_template` pip-installed (`--user -e`), casadi 3.6.7,
+  `t_renderer` v0.0.34 in `~/acados/bin`. `ACADOS_SOURCE_DIR` and `LD_LIBRARY_PATH` set in `~/.bashrc`.
+  Don't move to acados >= 0.5: this code sets `ocp.dims.N`, which 0.4.x migrates to
+  `solver_options.N_horizon` but newer versions ignore. Keep numpy at 1.26.x (ROS Humble needs numpy < 2):
+  pip-install with a `numpy==1.26.4` constraint.
+- The MPC generates and compiles its solver at startup into the working directory;
+  `run_mpc.sh` uses `~/px4_ws/mpc_run`.
+- **Micro XRCE-DDS Agent v2.4.3** built from source in `~/Micro-XRCE-DDS-Agent`, installed to
+  `~/.local` (`~/.local/bin/MicroXRCEAgent udp4 -p 8888`).
+- Not done: `sudo rosdep init && rosdep update` (needs the user's password).
+
+Build:
 
 ```bash
 cd ~/px4_ws && colcon build --symlink-install && source install/setup.bash

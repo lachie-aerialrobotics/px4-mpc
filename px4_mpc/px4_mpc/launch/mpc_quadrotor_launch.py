@@ -53,7 +53,7 @@ def generate_launch_description():
         ),
         Node(
             package='px4_mpc',
-            namespace='px4_mpc',
+            namespace='',  # RViz config expects /rviz_target_pose_marker
             executable='rviz_pos_marker',
             name='rviz_pos_marker',
             output='screen',
@@ -67,7 +67,7 @@ def generate_launch_description():
         #     output='screen'),
         Node(
             package='px4_offboard',
-            namespace='px4_offboard',
+            namespace='',  # visualizer uses relative fmu/... topics; RViz expects /px4_visualizer/...
             executable='visualizer',
             name='visualizer'
         ),

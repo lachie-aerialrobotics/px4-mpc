@@ -140,7 +140,7 @@ class SpacecraftMPC(Node):
     def set_publishers_subscribers(self, qos_profile_pub, qos_profile_sub):
         self.status_sub = self.create_subscription(
             VehicleStatus,
-            f'{self.namespace_prefix}/fmu/out/vehicle_status',
+            f'{self.namespace_prefix}/fmu/out/vehicle_status_v1',  # PX4 >= 1.16 versions this topic
             self.vehicle_status_callback,
             qos_profile_sub)
 

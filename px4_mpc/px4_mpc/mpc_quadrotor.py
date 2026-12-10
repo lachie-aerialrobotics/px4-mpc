@@ -82,7 +82,7 @@ class QuadrotorMPC(Node):
 
         self.status_sub = self.create_subscription(
             VehicleStatus,
-            '/fmu/out/vehicle_status',
+            '/fmu/out/vehicle_status_v1',  # PX4 >= 1.16 versions this topic
             self.vehicle_status_callback,
             qos_profile)
 

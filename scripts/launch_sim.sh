@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Launch PX4 SITL with the Gazebo (gz) x500 model, plus QGroundControl on Windows.
 # Lives in px4-mpc/scripts/ (backed up in git); ~/px4_ws/launch_sim.sh is a symlink to it.
-# Usage: ~/px4_ws/launch_sim.sh [model]   (default: gz_x500)
+# Usage: ~/px4_ws/launch_sim.sh [--headless] [model]   (default model: gz_x500)
+#   --headless  run Gazebo without its GUI window (e.g. when RViz shows the vehicle);
+#               less load on the GPU and on WSLg's display connection.
 # From Windows/Claude: wt.exe -w new --title "PX4 SITL x500" wsl.exe -d Ubuntu-22.04 -- /home/lachie/px4_ws/launch_sim.sh
 # Stop with `shutdown` at the pxh> prompt (or Ctrl+C): Gazebo and this window close too.
 # Note: don't edit this file while a sim launched from it is running (bash reads scripts as it goes).
+
+if [ "$1" = "--headless" ]; then
+    export HEADLESS=1   # read by PX4's px4-rc.gzsim: skips `gz sim -g`
+    shift
+fi
 
 source /opt/ros/humble/setup.bash
 
