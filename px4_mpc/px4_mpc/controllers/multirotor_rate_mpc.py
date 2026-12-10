@@ -49,8 +49,11 @@ class MultirotorRateMPC():
     # qz) yaw was effectively uncontrolled. For small errors it is an LQR with time constant
     # ~ sqrt(4 * yaw_rate / yaw) ~ 0.5 s.
     DEFAULT_WEIGHTS = {
-        'pos': 10.0, 'vel': 10.0, 'tilt': 0.1, 'yaw': 320.0,
-        'thrust': 10.0, 'rate': 50.0, 'yaw_rate': 20.0,   # rate was 500 (see model.max_rate)
+        # yaw 320 / yaw_rate 20 (time constant ~0.5 s) overshot: PX4's yaw-rate loop lags ~0.35 s.
+        # 160 / 40 (~1 s): joystick cross drift 0.22 -> 0.19 m; 100 / 50 gave 0.14 m but 0.35 m
+        # overshoot on fast forward+descent steps (measured 2026-12-10).
+        'pos': 10.0, 'vel': 10.0, 'tilt': 0.1, 'yaw': 160.0,
+        'thrust': 10.0, 'rate': 50.0, 'yaw_rate': 40.0,   # rate was 500 (see model.max_rate)
         'pos_terminal': 300.0, 'vel_terminal': 100.0,
     }
 

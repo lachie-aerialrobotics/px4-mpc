@@ -256,7 +256,10 @@ User found joystick flying laggy with drift on all axes. Measured with
   for ~0.15 s, pitch reaching ~-24 deg). PX4's yaw-rate loop lags the MPC's yaw-rate command by
   ~0.3-0.4 s (vs ~0.1 s for pitch), so the MPC's yaw correction (it assumes instant rates)
   overshoots. The initial ~+3 deg kick during the hard pitch-down is not explained by the
-  measured body yaw rate (~0) - unresolved. Options: slower yaw weights, PX4 MC_YAWRATE gains,
+  measured body yaw rate (~0) - unresolved; likely the EKF heading estimate moving during hard
+  acceleration (attitude yaw changes while the gyro shows ~0 yaw rate), unverified.
+  Yaw weights calmed to 160 / 40 (was 320 / 20): joystick cross 0.22 -> 0.19 m, steps still PASS
+  (W5 D2 overshoot 0.19 m). 100 / 50: cross 0.14 m but W5 D2 overshoot 0.34-0.38 m. Options: slower yaw weights, PX4 MC_YAWRATE gains,
   or a first-order rate model (structural).
 
 ## Yaw tracking (added 2026-12-10)
