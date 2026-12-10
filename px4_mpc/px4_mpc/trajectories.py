@@ -109,3 +109,73 @@ def rotation_to_quaternion(R):
         return np.array([(R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s])
     s = 2.0 * math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1])
     return np.array([(R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s])
+
+
+class StickCarrot:
+    """Joystick reference, like PX4's Position mode: the sticks command a velocity (in the heading
+    frame) and a yaw rate, which move a setpoint (the "carrot"); centred sticks hold it.
+
+    The MPC sees the carrot moving at the commanded velocity over its horizon, so it plans
+    ahead along the stick input. update() integrates the carrot each control step.
+    Sticks (PX4 manual_control_setpoint, [-1, 1]): pitch + forward, roll + right,
+    throttle + up (centred = hold altitude), yaw + clockwise.
+    """
+
+    def __init__(self, position, yaw, t):
+        self.position = np.array(position, dtype=float)
+        self.yaw = float(yaw)
+        self.t = float(t)
+        self.velocity = np.zeros(3)
+        self.yaw_rate = 0.0
+        self.min_altitude = -np.inf
+
+    def update(self, t, sticks, cfg, vehicle_position):
+        """Advance to time t. sticks = (roll, pitch, yaw, throttle) or None (no input: hold).
+
+        cfg: max_speed, max_climb, max_yaw_rate, deadband, leash, min_altitude.
+        """
+        dt = max(0.0, min(float(t) - self.t, 0.5))
+        self.min_altitude = cfg['min_altitude']
+        self.t = float(t)
+        if sticks is None:
+            roll = pitch = yaw = thr = 0.0
+        else:
+            roll, pitch, yaw, thr = (_deadband(s, cfg['deadband']) for s in sticks)
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        forward, right = np.array([c, s, 0.0]), np.array([s, -c, 0.0])
+        horizontal = pitch * forward + roll * right
+        n = np.linalg.norm(horizontal)
+        if n > 1.0:
+            horizontal /= n  # diagonal stick: no faster than max_speed
+        self.velocity = cfg['max_speed'] * horizontal + np.array([0.0, 0.0, cfg['max_climb'] * thr])
+        self.yaw_rate = -cfg['max_yaw_rate'] * yaw  # ENU yaw is counter-clockwise positive
+
+        # Leash: the sticks can't push the carrot further than `leash` from the vehicle (if the
+        # vehicle can't keep up, the carrot waits). Only stick motion is limited: a marker drag
+        # (/set_pose) can still put the carrot anywhere.
+        old_dist = np.linalg.norm(self.position - vehicle_position)
+        new_position = self.position + self.velocity * dt
+        new_dist = np.linalg.norm(new_position - vehicle_position)
+        if new_dist <= max(cfg['leash'], old_dist):
+            self.position = new_position
+        else:
+            self.velocity = np.zeros(3)  # waiting for the vehicle
+        self.yaw += self.yaw_rate * dt
+        if self.position[2] < cfg['min_altitude']:
+            self.position[2] = cfg['min_altitude']
+            self.velocity[2] = max(self.velocity[2], 0.0)
+
+    def sample(self, t):
+        tau = np.asarray(t, dtype=float) - self.t
+        p = self.position + tau[:, None] * self.velocity
+        p[:, 2] = np.maximum(p[:, 2], self.min_altitude)
+        return {'p': p, 'v': np.tile(self.velocity, (len(tau), 1)), 'a': np.zeros((len(tau), 3)),
+                'yaw': self.yaw + self.yaw_rate * tau, 'yaw_rate': np.full(len(tau), self.yaw_rate)}
+
+
+def _deadband(x, db):
+    """Zero within +/- db, rescaled to reach +/-1 at full deflection."""
+    x = max(-1.0, min(1.0, float(x)))
+    if abs(x) <= db:
+        return 0.0
+    return math.copysign((abs(x) - db) / (1.0 - db), x)

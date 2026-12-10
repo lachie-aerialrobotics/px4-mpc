@@ -15,6 +15,6 @@ export GZ_IP=127.0.0.1   # same gz-transport interface as PX4's Gazebo, for gz_c
 mkdir -p "$HOME/px4_ws/mpc_run"
 cd "$HOME/px4_ws/mpc_run" || exit 1
 
-ros2 launch px4_mpc mpc_quadrotor_launch.py
+ros2 launch px4_mpc mpc_quadrotor_launch.py "$@"   # e.g. trajectory:=joystick
 # Exit cleanly so Windows Terminal closes the tab after a stop (Ctrl+C / stop_mpc_demo.sh).
 exit 0

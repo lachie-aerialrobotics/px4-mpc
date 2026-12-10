@@ -201,6 +201,30 @@ constraints, not maximum flight performance, so predictions must match reality.
 - Tracking test has `--circle` (test_mpc_headless.sh --circle [--test-arg ...]); not needed by the
   user for now. One early run (with a 3 s ramp, since removed): 6 cm RMS, altitude 1 cm.
 
+## Joystick flying (added 2026-12-10)
+
+- `launch_mpc_demo.sh --fly --joystick [--model M]` (= launch arg `trajectory:=joystick`; also
+  switchable live via the `trajectory` parameter). Sticks: QGC (Windows) USB joystick or virtual
+  joysticks -> MAVLink MANUAL_CONTROL -> PX4 -> `/fmu/out/manual_control_setpoint` (already in
+  dds_topics; SITL sets COM_RC_IN_MODE 1 = joystick) -> MPC.
+- `StickCarrot` (trajectories.py), like PX4 Position mode: right stick = horizontal velocity in
+  the carrot's heading frame, throttle = climb rate (centre = hold), yaw stick = yaw rate (+ =
+  clockwise). The MPC horizon sees the carrot moving at the commanded velocity.
+  Params: joystick_max_speed 2, joystick_max_climb 1, joystick_max_yaw_rate 0.8 rad/s,
+  joystick_deadband 0.1, joystick_leash 2 m, joystick_min_altitude 0.5 m.
+- Safety: throttle ignored until seen centred (QGC's virtual throttle may rest at the bottom);
+  sticks older than 0.5 s = centred (hold); leash limits only stick motion (marker drags still
+  move the carrot anywhere); carrot frozen while landed (else the leash caps the takeoff height).
+- launch_sim.sh sets COM_RCL_EXCEPT=4 (bit 2 Offboard): losing joystick input (e.g. turning
+  QGC's virtual joystick off) would otherwise trigger NAV_RCL_ACT = Return.
+- MANUAL_CONTROL mapping (mavlink_receiver): x -> pitch, y -> roll, z 0..1000 -> throttle
+  (z/500 - 1, so 500 = centred), r -> yaw; all /1000.
+- Verified headless 2026-12-10 (pymavlink MANUAL_CONTROL on 14540): half forward 2 s -> 1.8 m
+  along heading; full climb 2 s -> +1.95 m; full yaw right 2 s -> -94 deg; centred/no input holds.
+- QGC setup (user side): virtual joysticks = Application Settings > General > Virtual Joystick
+  (+ Auto-Center Throttle); USB = Vehicle Setup > Joystick: enable, calibrate, throttle mode
+  "center stick is zero throttle".
+
 ## Yaw tracking (added 2026-12-10)
 
 - `/set_pose` uses the yaw of the requested orientation (roll/pitch ignored). ENU: 0 = east, 90 = north.

@@ -33,6 +33,10 @@ QGC_EXE='C:\Program Files\QGroundControl\QGroundControl.exe'
 # Sim time: PX4 reads ROS message timestamps as its own (Gazebo) clock instead of syncing them to
 # the agent's wall clock. Matches the ROS side running with use_sim_time (gz_clock_bridge -> /clock).
 export PX4_PARAM_UXRCE_DDS_SYNCT=0
+# Joystick (QGC MANUAL_CONTROL) loss must not kick the vehicle out of Offboard: the MPC holds
+# position itself when sticks stop arriving. COM_RCL_EXCEPT bit 2 = Offboard (default 0 would
+# trigger NAV_RCL_ACT, Return, e.g. after turning QGC's virtual joystick off).
+export PX4_PARAM_COM_RCL_EXCEPT=4
 # Per-model parameter overrides (e.g. the real hover thrust): sim_models.sh
 sim_model_env "$MODEL"
 

@@ -35,7 +35,7 @@
 from px4_mpc.models.multirotor_rate_model import MultirotorRateModel
 from px4_mpc.controllers.multirotor_rate_mpc import MultirotorRateMPC
 from px4_mpc.px4_params import read_px4_params
-from px4_mpc.trajectories import Hover, Circle, attitude_from_acceleration
+from px4_mpc.trajectories import Hover, Circle, StickCarrot, attitude_from_acceleration
 
 __author__ = "Jaeyoung Lim"
 __contact__ = "jalim@ethz.ch"
@@ -60,6 +60,7 @@ from px4_msgs.msg import VehicleLocalPosition
 from px4_msgs.msg import VehicleRatesSetpoint
 from px4_msgs.msg import HoverThrustEstimate
 from px4_msgs.msg import VehicleLandDetected
+from px4_msgs.msg import ManualControlSetpoint
 
 from mpc_msgs.srv import SetPose
 
@@ -145,6 +146,16 @@ class QuadrotorMPC(Node):
             self.land_detected_callback,
             qos_profile)
 
+        # Sticks (from QGC: USB joystick or on-screen joysticks, via MAVLink MANUAL_CONTROL).
+        self.manual_control_sub = self.create_subscription(
+            ManualControlSetpoint,
+            '/fmu/out/manual_control_setpoint',
+            self.manual_control_callback,
+            qos_profile)
+        self.sticks = None          # (roll, pitch, yaw, throttle), [-1, 1]
+        self.sticks_time = None     # node clock [s] when received
+        self.throttle_centred = False
+
         self.set_pose_srv = self.create_service(SetPose, '/set_pose', self.add_set_pos_callback)
 
         self.publisher_offboard_mode = self.create_publisher(OffboardControlMode, '/fmu/in/offboard_control_mode', qos_profile)
@@ -229,6 +240,13 @@ class QuadrotorMPC(Node):
             'thrust_scale': (1.0, 0.5, 1.5, 'TESTING ONLY: scales the thrust actually sent (hidden mismatch)'),
             'circle_radius': (2.0, 0.2, 20.0, 'circle trajectory radius [m], about the marker'),
             'circle_speed': (1.0, 0.0, 5.0, 'circle trajectory speed [m/s]'),
+            'joystick_max_speed': (2.0, 0.1, 10.0, 'joystick: horizontal speed at full stick [m/s]'),
+            'joystick_max_climb': (1.0, 0.1, 5.0, 'joystick: climb/descent rate at full stick [m/s]'),
+            'joystick_max_yaw_rate': (0.8, 0.05, yaw_rate_max, 'joystick: yaw rate at full stick [rad/s]'),
+            'joystick_deadband': (0.1, 0.0, 0.5, 'joystick: stick deadband (fraction of full deflection)'),
+            'joystick_leash': (2.0, 0.2, 20.0,
+                               'joystick: max distance of the setpoint from the vehicle [m]'),
+            'joystick_min_altitude': (0.5, 0.0, 20.0, 'joystick: setpoint altitude floor [m]'),
         }
         weight_ranges = {  # (min, max); defaults from MultirotorRateMPC.DEFAULT_WEIGHTS
             'pos': (0.0, 100.0), 'vel': (0.0, 100.0), 'tilt': (0.0, 10.0), 'yaw': (0.0, 3200.0),
@@ -244,7 +262,8 @@ class QuadrotorMPC(Node):
             self.declare_parameter(name, float(np.clip(default, lo, hi)), descriptor)
         others = {
             'use_hover_thrust_estimate': (True, 'take the hover thrust from PX4\'s online estimator'),
-            'trajectory': ('hover', 'hover: hold the marker; circle: horizontal circle about the marker'),
+            'trajectory': ('hover', 'hover: hold the marker; circle: horizontal circle about the marker; '
+                                    'joystick: fly with the sticks (QGC joystick / virtual joysticks)'),
             'yaw_mode': ('fixed', 'fixed: the marker\'s yaw; tangent: face the direction of travel'),
             'circle_clockwise': (False, 'circle direction, seen from above'),
         }
@@ -266,8 +285,8 @@ class QuadrotorMPC(Node):
                 new[p.name] = p.value
         if new['thrust_min'] >= new['thrust_max'] - 0.05:
             return SetParametersResult(successful=False, reason='thrust_min must be < thrust_max - 0.05')
-        if new['trajectory'] not in ('hover', 'circle'):
-            return SetParametersResult(successful=False, reason="trajectory: 'hover' or 'circle'")
+        if new['trajectory'] not in ('hover', 'circle', 'joystick'):
+            return SetParametersResult(successful=False, reason="trajectory: 'hover', 'circle' or 'joystick'")
         if new['yaw_mode'] not in ('fixed', 'tangent'):
             return SetParametersResult(successful=False, reason="yaw_mode: 'fixed' or 'tangent'")
         self.tunables = new
@@ -290,7 +309,7 @@ class QuadrotorMPC(Node):
             self.disturbance[:] = 0.0
         self.update_trajectory()
 
-    def update_trajectory(self):
+    def update_trajectory(self, from_set_pose=False):
         """(Re)build the reference trajectory from the tunables and the marker.
 
         Called on any parameter change and on /set_pose. Changes apply immediately (no
@@ -298,7 +317,22 @@ class QuadrotorMPC(Node):
         """
         t = self.tunables
         now = self.get_clock().now().nanoseconds * 1e-9
-        if t['trajectory'] == 'circle':
+        if t['trajectory'] == 'joystick':
+            if isinstance(self.trajectory, StickCarrot):
+                if from_set_pose:  # dragging the marker moves the carrot there
+                    self.trajectory.position = self.setpoint_position.copy()
+                    self.trajectory.yaw = self.setpoint_yaw
+                return
+            # Start from where the reference is now, so switching modes doesn't jump.
+            if self.trajectory is not None:
+                ref = self.trajectory.sample(np.array([now]))
+                start_p, start_yaw = ref['p'][0], float(ref['yaw'][0])
+            else:
+                start_p, start_yaw = self.setpoint_position, self.setpoint_yaw
+            self.trajectory = StickCarrot(start_p, start_yaw, now)
+            self.throttle_centred = False  # ignore throttle until it has been seen centred
+            self.get_logger().info('joystick mode: throttle is ignored until the stick is centred')
+        elif t['trajectory'] == 'circle':
             radius = float(t['circle_radius'])
             omega = float(t['circle_speed']) / radius * (-1.0 if t['circle_clockwise'] else 1.0)
             if isinstance(self.trajectory, Circle):
@@ -340,6 +374,25 @@ class QuadrotorMPC(Node):
             self.hover_thrust_estimate = float(msg.hover_thrust)
             if self.use_hover_thrust_estimate:
                 self.hover_thrust = self.hover_thrust_estimate
+
+    def manual_control_callback(self, msg):
+        if msg.valid:
+            self.sticks = (msg.roll, msg.pitch, msg.yaw, msg.throttle)
+            self.sticks_time = self.get_clock().now().nanoseconds * 1e-9
+
+    def current_sticks(self, now):
+        """Latest sticks, or None if there are none or they are over 0.5 s old (= centred)."""
+        if self.sticks is None or now - self.sticks_time > 0.5:
+            return None
+        roll, pitch, yaw, thr = self.sticks
+        if not self.throttle_centred:
+            # e.g. QGC's on-screen throttle can rest at the bottom, which would mean "descend".
+            if abs(thr) < 0.15:
+                self.throttle_centred = True
+                self.get_logger().info('joystick: throttle centred, climb/descent enabled')
+            else:
+                thr = 0.0
+        return (roll, pitch, yaw, thr)
 
     def land_detected_callback(self, msg):
         self.landed = bool(msg.landed or msg.maybe_landed or msg.ground_contact)
@@ -446,6 +499,14 @@ class QuadrotorMPC(Node):
 
         # Reference over the horizon, from the trajectory, at the MPC's shooting nodes.
         now = self.get_clock().now().nanoseconds * 1e-9
+        if isinstance(self.trajectory, StickCarrot) and self.landed:
+            self.trajectory.t = now  # on the ground (e.g. taking off): hold, sticks/leash inactive
+        elif isinstance(self.trajectory, StickCarrot):
+            t = self.tunables
+            cfg = {'max_speed': t['joystick_max_speed'], 'max_climb': t['joystick_max_climb'],
+                   'max_yaw_rate': t['joystick_max_yaw_rate'], 'deadband': t['joystick_deadband'],
+                   'leash': t['joystick_leash'], 'min_altitude': t['joystick_min_altitude']}
+            self.trajectory.update(now, self.current_sticks(now), cfg, self.vehicle_local_position)
         N, dt = self.mpc.N, self.mpc.Tf / self.mpc.N
         ref = self.trajectory.sample(now + dt * np.arange(N + 1))
 
@@ -544,7 +605,7 @@ class QuadrotorMPC(Node):
             self.setpoint_yaw = 0.0
         else:
             self.setpoint_yaw = float(yaw_from_quaternion(o.w, o.x, o.y, o.z))
-        self.update_trajectory()
+        self.update_trajectory(from_set_pose=True)
 
         return response
 

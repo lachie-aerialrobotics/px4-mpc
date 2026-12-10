@@ -7,6 +7,8 @@
 #
 # Usage (from WSL): ~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh [--fly] [--gui] [--speed N] [--model M]
 #   --model M  x500 (default) or tricopter_base; see sim_models.sh
+#   --joystick start the MPC in joystick mode: fly with QGC's virtual joysticks or a USB
+#              joystick set up in QGC (sticks reach the MPC via PX4's manual_control_setpoint)
 #   --fly  arm and switch to Offboard automatically once everything is ready, so the MPC takes
 #          off by itself (to ENU (0, 0, 3)). Progress is logged to ~/px4_ws/auto_fly.log.
 #   --gui  also show the Gazebo window (by default Gazebo is headless and RViz shows the vehicle).
@@ -14,10 +16,11 @@
 # Without --fly: arm + switch to Offboard yourself (QGC, or `commander mode offboard` then
 # `commander arm` at pxh>). The MPC only sends commands while PX4 is in Offboard mode.
 
-FLY=0; GUI=0; SPEED=1; MODEL=x500
+FLY=0; GUI=0; SPEED=1; MODEL=x500; MPC_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --fly) FLY=1; shift ;;
+        --joystick) MPC_ARGS+=(trajectory:=joystick); shift ;;
         --gui) GUI=1; shift ;;
         --speed) SPEED="$2"; shift 2 ;;
         --model) MODEL="$2"; shift 2 ;;
@@ -39,7 +42,7 @@ SIM_ARGS+=(--speed "$SPEED" --model "$MODEL")
 cd /mnt/c || exit 1
 wt.exe -w new --title "Sim" wsl.exe -d "$DISTRO" -- "$SCRIPTS/launch_sim.sh" "${SIM_ARGS[@]}" \
     \; new-tab --title "XRCE Agent" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_xrce_agent.sh" \
-    \; new-tab --title "MPC" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_mpc.sh"
+    \; new-tab --title "MPC" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_mpc.sh" "${MPC_ARGS[@]}"
 
 if [ $FLY = 1 ]; then
     # Detached, so it keeps going after this launcher (or the terminal that ran it) exits.
