@@ -63,6 +63,9 @@ def generate_launch_description():
       controller (default mpc_quadrotor): the MPC node: mpc_quadrotor (the base MPC) or
                            mpc_ground_target (base + body-line ground-target constraint; the node
                            is then /px4_mpc/mpc_ground_target).
+      whales (default false): also start whale_sim (simulated whale masks on
+                           /whale/ground_mask, for mpc_ground_target's whale follow), with
+                           whale_scenario (random | pass), whale_count, whale_seed.
       reconfigure (default = rviz): open rqt_reconfigure, with sliders for every MPC tunable
                            (select /px4_mpc/mpc_quadrotor). Slider ranges come from PX4's
                            parameters, read by the MPC node at startup.
@@ -91,6 +94,22 @@ def generate_launch_description():
         DeclareLaunchArgument('trajectory', default_value='hover'),
         DeclareLaunchArgument('controller', default_value='mpc_quadrotor'),
         DeclareLaunchArgument('drag_coefficient', default_value='0.0'),
+        DeclareLaunchArgument('whales', default_value='false'),
+        DeclareLaunchArgument('whale_scenario', default_value='random'),
+        DeclareLaunchArgument('whale_count', default_value='3'),
+        DeclareLaunchArgument('whale_seed', default_value='1'),
+        Node(
+            package='px4_mpc',
+            executable='whale_sim',
+            name='whale_sim',
+            output='screen',
+            emulate_tty=True,
+            parameters=[sim_time, {
+                'scenario': LaunchConfiguration('whale_scenario'),
+                'num_whales': ParameterValue(LaunchConfiguration('whale_count'), value_type=int),
+                'seed': ParameterValue(LaunchConfiguration('whale_seed'), value_type=int)}],
+            condition=IfCondition(LaunchConfiguration('whales')),
+        ),
         Node(
             package='px4_mpc',
             executable='gz_clock_bridge',

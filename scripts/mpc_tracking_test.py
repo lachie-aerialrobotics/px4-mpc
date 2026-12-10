@@ -39,6 +39,9 @@ from mpc_msgs.srv import SetPose
 from rcl_interfaces.msg import Parameter, ParameterValue, ParameterType
 from rcl_interfaces.srv import SetParameters
 from visualization_msgs.msg import Marker
+from geometry_msgs.msg import PoseArray
+from nav_msgs.msg import Path
+from std_msgs.msg import String
 
 # (label, x east, y north, z up, yaw deg). Yaw is ENU: 0 = facing east, 90 = facing north.
 # The first entry is the MPC's own default setpoint: it is not sent, only waited for, and
@@ -84,6 +87,27 @@ class Tracker(Node):
         self.vels = []     # (t [s], vx, vy, vz) in ENU
         self.yaws = []     # (t [s], yaw deg) in ENU
         self.armed = False
+        self.tilts = []    # (t [s], tilt deg)
+        # Whale follow (--whale-test): lock status changes, the circle centre, the true whale.
+        self.create_subscription(String, "/px4_mpc/whale_lock", self.on_lock, 10)
+        self.create_subscription(Path, "/px4_mpc/target_track", self.on_track, 10)
+        self.create_subscription(PoseArray, "/whale_sim/truth", self.on_truth, 10)
+        self.lock = []     # (t, status) on change
+        self.circle = None  # (x, y) latest circle centre
+        self.whale = None   # (x, y) latest true centre of the first whale
+
+    def on_lock(self, msg):
+        if not self.lock or self.lock[-1][1] != msg.data:
+            self.lock.append((self.now() or 0.0, msg.data))
+
+    def on_track(self, msg):
+        if msg.poses:
+            p = msg.poses[-1].pose.position
+            self.circle = (p.x, p.y)
+
+    def on_truth(self, msg):
+        if msg.poses:
+            self.whale = (msg.poses[0].position.x, msg.poses[0].position.y)
 
     def on_cmd(self, msg):
         self.cmd_count += 1
@@ -133,6 +157,8 @@ class Tracker(Node):
         w, x, y, z = w / n, x / n, y / n, z / n        # or the yaw formula below is wrong away from 0/180
         yaw = math.degrees(math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z)))
         self.yaws.append((msg.timestamp * 1e-6, yaw))
+        self.tilts.append((msg.timestamp * 1e-6,
+                           math.degrees(math.acos(max(-1.0, min(1.0, 1.0 - 2.0 * (x * x + y * y)))))))
 
     def now(self):
         return self.samples[-1][0] if self.samples else None
@@ -253,6 +279,66 @@ def stick_script(node, args, sticks, fly, stop, th):
     return 0 if ok else 1
 
 
+def whale_test(node, args, sticks, fly, stop, th):
+    """Whale follow, with whale_sim scenario 'pass' (one whale heading east at 1.5 m/s along
+    y = 1, starting once the vehicle is above 6 m): climb to ~8 m, hands off until the circle
+    locks on, track 25 s, then full right stick 2 s (must release), hands off 8 s (must not
+    re-lock: that whale is blocked until the circle has left it).
+    PASS: locks on, circle within 1.5 m of the whale's centre on average (3 m max) from 5 s after
+    the lock, releases within 1 s, no re-lock, tilt under 15 deg while tracking (the release itself is
+    full stick, i.e. base joystick behaviour)."""
+    def locked():
+        return bool(node.lock) and node.lock[-1][1].startswith('locked')
+    try:
+        fly(6.0)
+        sticks[:] = [0, 0, 1000, 0]
+        fly(5.0)
+        sticks[:] = [0, 0, 500, 0]
+        t0 = node.now()
+        while not locked() and node.now() < t0 + 45.0:
+            fly(0.2)
+        if not locked():
+            print(f"whale test: no lock within 45 s (status {node.lock[-3:]})")
+            print("RESULT: FAIL (no lock)")
+            return 1
+        t_lock = node.now()
+        errs = []
+        while node.now() < t_lock + 25.0:
+            fly(0.2)
+            if node.now() > t_lock + 5.0 and node.circle and node.whale:
+                errs.append(math.dist(node.circle, node.whale))
+        tilt_track = max(a for t, a in node.tilts if t_lock <= t)
+        sticks[:] = [0, 1000, 500, 0]
+        t_rel = node.now()
+        fly(2.0)
+        released = [t for t, s in node.lock if t >= t_rel and not s.startswith('locked')]
+        sticks[:] = [0, 0, 500, 0]
+        fly(8.0)
+        relock = [t for t, s in node.lock if t > t_rel + 2.0 and s.startswith('locked')]
+    except RuntimeError as e:
+        print(f"ERROR: {e}")
+        return 2
+    finally:
+        stop.set()
+        th.join(timeout=1.0)
+    mean_err = sum(errs) / len(errs) if errs else float('inf')
+    max_err = max(errs) if errs else float('inf')
+    t_release = released[0] - t_rel if released else None
+    tilt_max = max(a for t, a in node.tilts if t >= t0)
+    print(f"\nwhale test: locked {t_lock - t0:.1f} s after the climb; circle to whale centre "
+          f"mean {mean_err:.2f} m, max {max_err:.2f} m (5..25 s after the lock); tilt while "
+          f"tracking {tilt_track:.0f} deg, overall {tilt_max:.0f} deg; released "
+          + (f"{t_release:.2f} s after the stick" if t_release is not None else "NOT")
+          + f"; re-locks {len(relock)}")
+    print("lock status changes:", ", ".join(f"{t - t0:.1f}s {s}" for t, s in node.lock if t >= t0))
+    flown = node.samples[-1][0] - node.samples[0][0]
+    print(f"MPC command rate: {node.cmd_count / flown:.1f} Hz in sim time")
+    ok = (mean_err < 1.5 and max_err < 3.0 and t_release is not None and t_release < 1.0
+          and not relock and tilt_track < 15.0)
+    print("RESULT: " + ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
 def joystick_test(node, args, wall):
     """Stick steps via MAVLink MANUAL_CONTROL; see the module docstring."""
     from pymavlink import mavutil
@@ -286,6 +372,8 @@ def joystick_test(node, args, wall):
     results = []
     if args.stick_script:
         return stick_script(node, args, sticks, fly, stop, th)
+    if args.whale_test:
+        return whale_test(node, args, sticks, fly, stop, th)
     try:
         fly(6.0)  # take off and settle with centred sticks (also releases the throttle gate)
         for label, st, axis, vcmd in steps:
@@ -431,6 +519,9 @@ def main():
                     help="joystick: fly the AGGRESSIVE stick sequence instead of the steps")
     ap.add_argument("--stick-time", type=float, default=3.0, help="joystick: seconds of full stick")
     ap.add_argument("--release-time", type=float, default=6.0, help="joystick: seconds after release")
+    ap.add_argument("--whale-test", action="store_true",
+                    help="joystick: whale follow test (needs mpc_ground_target with whales:=true "
+                         "whale_scenario:=pass)")
     ap.add_argument("--joy-speed", type=float, default=2.0,
                     help="joystick: horizontal speed the stick steps command (for t90)")
     ap.add_argument("--stick-level", type=float, default=1.0,

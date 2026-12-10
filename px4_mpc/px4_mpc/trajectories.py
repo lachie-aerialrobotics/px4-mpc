@@ -10,6 +10,8 @@ import math
 
 import numpy as np
 
+from px4_mpc.whale_tracker import WhaleFollow
+
 
 class Hover:
     """A fixed setpoint (the RViz marker / /set_pose)."""
@@ -273,6 +275,7 @@ class GroundTarget(StickCarrot):
         self.input_vector = np.zeros(2)
         self._stick_mag = (0.0, 0.0)  # (horizontal, yaw) stick magnitude after the deadband
         self.fast_brake = False  # slowing down from above precise_speed (see update())
+        self.follow = WhaleFollow()  # lock onto a tracked whale (cfg['whales'], see update())
 
     @classmethod
     def from_vehicle_reference(cls, position, yaw, t, angle):
@@ -313,8 +316,9 @@ class GroundTarget(StickCarrot):
         # with a moving target hardly loosens the circle).
         return v_p + b * (max(v_max, v_p) - v_p), b * b
 
-    def stick_targets(self, sticks, cfg):
-        """As StickCarrot.stick_targets with shaped horizontal speed and yaw rate (shape())."""
+    def stick_targets(self, sticks, cfg, with_drift=True):
+        """As StickCarrot.stick_targets with shaped horizontal speed and yaw rate (shape()),
+        plus the whale lock's drift (velocity and yaw rate) unless with_drift is False."""
         if sticks is None:
             roll = pitch = yaw = thr = 0.0
         else:
@@ -330,7 +334,11 @@ class GroundTarget(StickCarrot):
             target += speed * horizontal / m
         rate, _ = self.shape(abs(yaw), m_p, cfg['precise_yaw_rate'], cfg['max_yaw_rate'])
         self._stick_mag = (min(m, 1.0), abs(yaw))
-        return target, -math.copysign(rate, yaw)  # ENU yaw is counter-clockwise positive
+        yaw_rate = -math.copysign(rate, yaw)  # ENU yaw is counter-clockwise positive
+        if with_drift:
+            target[:2] += self.follow.drift
+            yaw_rate += self.follow.drift_yaw_rate
+        return target, yaw_rate
 
     def update(self, t, sticks, cfg, vehicle_position, vehicle_velocity):
         """As StickCarrot.update, blended by the aggressiveness beta (0 .. 1).
@@ -350,12 +358,18 @@ class GroundTarget(StickCarrot):
         radius to the joystick leash. The node blends the MPC with the same beta.
         """
         dt = max(0.0, min(float(t) - self.t, 0.5))
-        target, _ = self.stick_targets(sticks, cfg)
+        target, _ = self.stick_targets(sticks, cfg, with_drift=False)
         m_h, m_y = self._stick_mag
         m_p = cfg['precise_stick']
-        b_stick = max(self.shape(m_h, m_p, 0.0, 0.0)[1], self.shape(m_y, m_p, 0.0, 0.0)[1])
+        outer = max(m_h - m_p, m_y - m_p, 0.0) / max(1.0 - m_p, 1e-6)  # 0..1 beyond the zone
+        b_stick = outer * outer  # as shape()
+        self.follow.update(t, dt, cfg.get('whales'), self.position[:2], cfg['target_radius'],
+                           self.yaw, target[:2], outer, self.beta,
+                           align_yaw=cfg.get('whale_align_yaw', False),
+                           max_yaw_rate=cfg['precise_yaw_rate'])
         v_p, v_max = cfg['precise_speed'], max(cfg['max_speed'], cfg['precise_speed'] + 1e-3)
-        speed = np.linalg.norm(self.velocity[:2])
+        # Speeds relative to the locked whale's drift: following a fast whale isn't "fast".
+        speed = np.linalg.norm(self.velocity[:2] - self.follow.drift)
         b_speed = min(max((speed - v_p) / (v_max - v_p), 0.0), 1.0)
         # Slowing down from above precise_speed: keep braking firmly to the end (sqrt: still 0.3
         # of the way to the joystick's braking at a tenth of max speed left), not at the gentle

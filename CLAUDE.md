@@ -515,3 +515,51 @@ Results:
       max 0.9 r), tilt ≤ 14°.
     - 78% stick (4.3 m/s): inside 100%.
     - Aggressive and full-speed runs: PASS (tilt 32° / 24°).
+
+## Whale follow (added 2026-12-10)
+The ground target is for a whale-tracking drone; the detector (the user's whale_seg project:
+body-only instance masks) will be projected onto the ground. The controller must not rely on
+the detector's tracking: **the contract is a ground mask only**, with no identities.
+- **Contract:** `/whale/ground_mask`, nav_msgs/OccupancyGrid in `map` (ENU), axis-aligned:
+  -1 unseen, 0 seen, 100 whale.
+- **`whale_sim`** (`whale_sim.py`, launch arg `whales:=true`, `launch_mpc_demo.sh --whales [N]`)
+  simulates this mask:
+  - Ellipses 2 m × 5 m × a random scale of 1–2, moving with random speed and turn rate
+    (0.3–5 m/s).
+  - Only what a pinhole camera along the body line sees: 80° HFOV, 16:9, 60 m range.
+  - Also publishes `/whale_sim/markers` (true outlines, camera footprint) and `/whale_sim/truth`
+    (PoseArray, for tests).
+  - Scenario `pass` (tests): one whale (scale 1.4) heading east at 1.5 m/s along y = 1, starting
+    once the vehicle is above 6 m.
+- **`whale_tracker.BlobTracker`** (runs in mpc_ground_target, on each mask):
+  - Connected components, then centroid, axis, length and width from second moments.
+  - "Truncated" blobs (touching unseen cells) count with a large measurement noise and don't
+    update the size.
+  - Greedy gated nearest-neighbour association; a constant-velocity Kalman filter per track.
+  - Confirmed after 3 hits, dropped after 3 s unseen. Heading = body axis, pointed along the
+    velocity.
+- **`whale_tracker.WhaleFollow`** (in `GroundTarget`): idle → candidate → locked.
+  - **Candidate:** a tracked whale touches the circle and the pilot is in the precise zone.
+  - **Lock:** after `whale_capture_time` (1 s).
+  - **Locked:** drift velocity α(v_whale + pull) is added to the stick target. α ramps up over
+    `whale_ramp_time` (2 s). pull = `whale_pull_gain` (0.4/s) × (whale point − centre), at most
+    1.5 m/s. The whale point is set at lock to where the circle is (clamped into 0.6 of the
+    ellipse); the sticks move it, in the whale's frame.
+  - **Release:** stick beyond `whale_release_stick` (0.15 of the outer zone). That whale is then
+    blocked until the circle has left it. Losing the track (dropped by the tracker) also
+    releases.
+  - The aggressiveness speeds are relative to the drift, so following a fast whale doesn't
+    loosen the circle.
+  - `whale_follow` turns it on or off; `whale_align_yaw` (off) turns the heading to the
+    whale's.
+- **RViz:**
+  - "Whale mask" (Map, costmap colours), "Whales (truth, camera)", "Whale tracks".
+  - Track colours: blue tracked, yellow candidate, green locked, plus a sphere on the whale point.
+- **Status:** `/px4_mpc/whale_lock` (String: idle / candidate N / locked N).
+- **Test:** `mpc_tracking_test.py --whale-test`, with `whales:=true whale_scenario:=pass`.
+  x500 at 2x: lock 1 s after first contact; circle within 0.94 m of the whale centre on average
+  (max 1.8 m, mostly the kept offset); tilt 5° while tracking; released 0.1 s after full stick;
+  no re-lock; 50 Hz. Aggressive script with 6 random whales: PASS.
+- **Kill patterns:** stop_mpc_demo.sh and test_mpc_headless.sh must include
+  `[p]x4_mpc/whale_sim`. Before that was added, stale whale_sims survived the tests and
+  published a second set of whales.

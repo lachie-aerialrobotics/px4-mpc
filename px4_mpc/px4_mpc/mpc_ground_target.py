@@ -40,6 +40,9 @@ from px4_mpc.mpc_quadrotor import (QuadrotorMPC, quaternion_multiply, quaternion
 from px4_mpc.models.multirotor_pointing_model import MultirotorPointingModel
 from px4_mpc.controllers.multirotor_pointing_mpc import MultirotorPointingMPC
 from px4_mpc.trajectories import GroundTarget
+from px4_mpc.whale_tracker import BlobTracker
+from nav_msgs.msg import OccupancyGrid
+from std_msgs.msg import String
 from px4_msgs.msg import VehicleOdometry
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy
 
@@ -83,6 +86,8 @@ class GroundTargetMPC(QuadrotorMPC):
         self.chatter_count = 0
         self.chattering = False
         self.fallback = False
+        self.whale_tracker = BlobTracker()
+        self.lock_status = ''
         super().__init__()
         self.ground_target_pub = self.create_publisher(MarkerArray, '/px4_mpc/ground_target', 10)
         # Ground track of the circle centre (like px4_visualizer's vehicle_path), 10 Hz, last
@@ -94,6 +99,17 @@ class GroundTargetMPC(QuadrotorMPC):
                          durability=QoSDurabilityPolicy.RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
                          history=QoSHistoryPolicy.RMW_QOS_POLICY_HISTORY_KEEP_LAST, depth=1)
         self.create_subscription(VehicleOdometry, '/fmu/out/vehicle_odometry', self.odometry_callback, qos)
+        # Whale masks on the ground (real pipeline or whale_sim): blobs only, no identities.
+        self.create_subscription(OccupancyGrid, '/whale/ground_mask', self.whale_mask_callback, 10)
+        self.whale_pub = self.create_publisher(MarkerArray, '/px4_mpc/whale_tracks', 10)
+        self.lock_pub = self.create_publisher(String, '/px4_mpc/whale_lock', 10)
+
+    def whale_mask_callback(self, msg):
+        info = msg.info
+        grid = np.asarray(msg.data, dtype=np.int8).reshape(info.height, info.width)
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        origin = (info.origin.position.x, info.origin.position.y)  # axis-aligned grids only
+        self.whale_tracker.update(t, grid, origin, info.resolution)
 
     def odometry_callback(self, msg):
         w = msg.angular_velocity  # body FRD
@@ -102,7 +118,15 @@ class GroundTargetMPC(QuadrotorMPC):
 
     def carrot_config(self, cfg):
         t = self.tunables
-        return dict(cfg, target_radius=float(t['target_radius']),
+        if isinstance(self.trajectory, GroundTarget):
+            f = self.trajectory.follow
+            f.capture_time = float(t['whale_capture_time'])
+            f.ramp_time = float(t['whale_ramp_time'])
+            f.pull_gain = float(t['whale_pull_gain'])
+            f.release_stick = float(t['whale_release_stick'])
+        now = self.get_clock().now().nanoseconds * 1e-9
+        whales = self.whale_tracker.estimates(now) if t['whale_follow'] else None
+        return dict(cfg, whales=whales, whale_align_yaw=bool(t['whale_align_yaw']), target_radius=float(t['target_radius']),
                     tilt_share=float(t['target_tilt_share']),
                     precise_stick=float(t['precise_stick']),
                     precise_speed=float(t['precise_speed']),
@@ -201,6 +225,17 @@ class GroundTargetMPC(QuadrotorMPC):
                                 'ground_target: if the hit point gets this many radii from the '
                                 'centre, track the level reference position instead (base MPC) '
                                 'until it is back inside the circle'),
+            'whale_capture_time': (1.0, 0.0, 10.0,
+                                   'whale follow: seconds a tracked whale must touch the circle '
+                                   '(pilot in the precise zone) before the circle locks on'),
+            'whale_ramp_time': (2.0, 0.1, 10.0,
+                                'whale follow: seconds for the circle to take up the whale\'s motion'),
+            'whale_pull_gain': (0.4, 0.0, 2.0,
+                                'whale follow: pull [1/s] of the circle towards its point on the '
+                                'whale (set at lock, moved by the sticks)'),
+            'whale_release_stick': (0.15, 0.0, 1.0,
+                                    'whale follow: stick beyond the precise zone (fraction of the '
+                                    'outer zone) that releases the whale'),
             'drag_coefficient': (0.0, 0.0, 1.0,
                                  'MPC model: linear horizontal drag [1/s] (rotor drag, from the '
                                  'Gazebo model: x500 0.12, tricopter_base 0.016; the launch '
@@ -213,7 +248,12 @@ class GroundTargetMPC(QuadrotorMPC):
                              'MPC model: PX4 yaw rate loop time constant [s] (SITL logs: '
                              '0.5 tricopter, 0.8 x500, poor first-order fits)'),
         }
-        return floats, {}
+        others = {
+            'whale_follow': (True, 'ground_target: lock the circle onto whales tracked in '
+                                   '/whale/ground_mask'),
+            'whale_align_yaw': (False, 'whale follow: also turn the heading to the whale\'s'),
+        }
+        return floats, others
 
     @property
     def line_angle(self):
@@ -373,6 +413,67 @@ class GroundTargetMPC(QuadrotorMPC):
                 m.action = Marker.DELETE
             marker(6, Marker.ARROW, (0.0, 0.0, 0.0, 0.0), (0.1, 0.1, 0.1)).action = Marker.DELETE
         self.ground_target_pub.publish(MarkerArray(markers=markers))
+        self.publish_whales(stamp, target)
+
+    def publish_whales(self, stamp, target):
+        """Tracked whales: outline + velocity arrow. Blue: tracked (coasting: faint), yellow:
+        candidate, green: locked (with the circle's point on the whale as a sphere)."""
+        now = self.get_clock().now().nanoseconds * 1e-9
+        follow = target.follow if target is not None else None
+        status = 'idle' if follow is None else (
+            follow.state if follow.track_id is None else f'{follow.state} {follow.track_id}')
+        if status != self.lock_status:
+            self.get_logger().info(f'whale follow: {status}')
+            self.lock_status = status
+        self.lock_pub.publish(String(data=status))
+        if self.extras_count % 4:  # tracks at 12.5 Hz
+            return
+        clear = Marker()
+        clear.header.frame_id = 'map'
+        clear.action = Marker.DELETEALL
+        markers = [clear]
+        for w in self.whale_tracker.estimates(now):
+            state = follow.state if follow is not None and follow.track_id == w.id else None
+            rgba = ((0.1, 1.0, 0.2, 1.0) if state == 'locked' else
+                    (1.0, 0.9, 0.0, 1.0) if state == 'candidate' else
+                    (0.1, 0.4, 1.0, 0.9 if w.coasting < 0.3 else 0.4))
+            m = Marker()
+            m.header.frame_id = 'map'
+            m.header.stamp = stamp
+            m.ns = 'whale_tracks'
+            m.id = 2 * w.id
+            m.type = Marker.LINE_STRIP
+            m.scale.x = 0.1 if state == 'locked' else 0.06
+            m.color.r, m.color.g, m.color.b, m.color.a = rgba
+            m.pose.orientation.w = 1.0
+            th = np.linspace(0.0, 2 * np.pi, 49)
+            m.points = [_point(np.append(w.world([0.5 * w.length * math.cos(a),
+                                                  0.5 * w.width * math.sin(a)]), 0.04))
+                        for a in th]
+            markers.append(m)
+            a = Marker()
+            a.header = m.header
+            a.ns = 'whale_tracks'
+            a.id = 2 * w.id + 1
+            a.type = Marker.ARROW
+            a.scale.x, a.scale.y, a.scale.z = 0.08, 0.2, 0.25
+            a.color = m.color
+            a.pose.orientation.w = 1.0
+            a.points = [_point(np.append(w.p, 0.05)), _point(np.append(w.p + w.v, 0.05))]
+            markers.append(a)
+        if follow is not None and follow.state == 'locked' and follow.whale is not None:
+            m = Marker()
+            m.header.frame_id = 'map'
+            m.header.stamp = stamp
+            m.ns = 'whale_point'
+            m.id = 0
+            m.type = Marker.SPHERE
+            m.scale.x = m.scale.y = m.scale.z = 0.2
+            m.color.r, m.color.g, m.color.b, m.color.a = 0.1, 1.0, 0.2, 1.0
+            m.pose.orientation.w = 1.0
+            m.pose.position = _point(np.append(follow.whale.world(follow.offset), 0.05))
+            markers.append(m)
+        self.whale_pub.publish(MarkerArray(markers=markers))
 
     def log_target_stats(self):
         now = self.get_clock().now().nanoseconds * 1e-9

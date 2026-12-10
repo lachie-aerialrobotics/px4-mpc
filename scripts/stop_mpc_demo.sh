@@ -15,7 +15,7 @@ for _ in $(seq 1 15); do
     sleep 1
 done
 # Anything still running after 15 s gets a firmer stop.
-pkill -f "[r]viz2|[m]pc_quadrotor|[p]x4_mpc/mpc_ground_target|[r]viz_pos_marker|[v]isualizer|[g]z_clock_bridge|[g]z sim" 2>/dev/null
+pkill -f "[r]viz2|[m]pc_quadrotor|[p]x4_mpc/mpc_ground_target|[p]x4_mpc/whale_sim|[r]viz_pos_marker|[v]isualizer|[g]z_clock_bridge|[g]z sim" 2>/dev/null
 pkill -x px4 2>/dev/null
 sleep 2
 pgrep -af "[r]os2 launch px4_mpc|[r]viz2|[M]icroXRCEAgent|[g]z sim|[b]in/px4$" || echo "demo stopped"

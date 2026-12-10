@@ -75,15 +75,15 @@ cleanup() {
         [ $alive = 0 ] && break; sleep 1
     done
     for pid in "${PIDS[@]}"; do kill -9 "$pid" 2>/dev/null; done
-    pkill -f "[m]pc_quadrotor|[p]x4_mpc/mpc_ground_target|[g]z_clock_bridge" 2>/dev/null
+    pkill -f "[m]pc_quadrotor|[p]x4_mpc/mpc_ground_target|[p]x4_mpc/whale_sim|[g]z_clock_bridge" 2>/dev/null
     pkill -x px4 2>/dev/null
     pkill -f "^gz sim .*$PX4_DIR" 2>/dev/null
     # Wait for slow exits (Gazebo server, MPC node) so a back-to-back run starts clean.
     for _ in $(seq 1 10); do
-        pgrep -f "[m]pc_quadrotor|[p]x4_mpc/mpc_ground_target|[g]z_clock_bridge|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" >/dev/null || break
+        pgrep -f "[m]pc_quadrotor|[p]x4_mpc/mpc_ground_target|[p]x4_mpc/whale_sim|[g]z_clock_bridge|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" >/dev/null || break
         sleep 1
     done
-    pkill -9 -f "[m]pc_quadrotor|[p]x4_mpc/mpc_ground_target|[g]z_clock_bridge|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" 2>/dev/null
+    pkill -9 -f "[m]pc_quadrotor|[p]x4_mpc/mpc_ground_target|[p]x4_mpc/whale_sim|[g]z_clock_bridge|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" 2>/dev/null
     rm -f /tmp/px4-sock-* /tmp/px4_lock-*
 }
 trap cleanup EXIT
