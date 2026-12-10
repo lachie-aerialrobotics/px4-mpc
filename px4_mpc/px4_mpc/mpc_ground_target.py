@@ -420,8 +420,8 @@ class GroundTargetMPC(QuadrotorMPC):
         self.publish_whales(stamp, target)
 
     def publish_whales(self, stamp, target):
-        """Tracked whales: outline + velocity arrow. Blue: tracked (coasting: faint), yellow:
-        candidate, green: locked (with the circle's point on the whale as a sphere)."""
+        """Tracked whales: template cells + velocity arrow. Blue: tracked (coasting: faint),
+        yellow: candidate, green: locked (with the circle's spot on the whale as a sphere)."""
         now = self.get_clock().now().nanoseconds * 1e-9
         follow = target.follow if target is not None else None
         status = 'idle' if follow is None else (
@@ -446,15 +446,13 @@ class GroundTargetMPC(QuadrotorMPC):
             m.header.stamp = stamp
             m.ns = 'whale_tracks'
             m.id = 2 * w.id
-            m.type = Marker.LINE_STRIP
-            m.scale.x = 0.1 if state == 'locked' else 0.06
+            m.type = Marker.POINTS  # the track's template cells (no shape is fitted)
+            m.scale.x = m.scale.y = 0.12 if state == 'locked' else 0.08
             m.color.r, m.color.g, m.color.b, m.color.a = rgba
             m.pose.orientation.w = 1.0
-            th = np.linspace(0.0, 2 * np.pi, 49)
-            m.points = [_point(np.append(w.world([0.5 * w.length * math.cos(a),
-                                                  0.5 * w.width * math.sin(a)]), 0.04))
-                        for a in th]
+            m.points = [_point(np.append(q, 0.04)) for q in w.outline_points(250)]
             markers.append(m)
+            c = w.outline_points(10**6).mean(axis=0)
             a = Marker()
             a.header = m.header
             a.ns = 'whale_tracks'
@@ -463,7 +461,7 @@ class GroundTargetMPC(QuadrotorMPC):
             a.scale.x, a.scale.y, a.scale.z = 0.08, 0.2, 0.25
             a.color = m.color
             a.pose.orientation.w = 1.0
-            a.points = [_point(np.append(w.p, 0.05)), _point(np.append(w.p + w.v, 0.05))]
+            a.points = [_point(np.append(c, 0.05)), _point(np.append(c + w.v, 0.05))]
             markers.append(a)
         if follow is not None and follow.state == 'locked' and follow.whale is not None:
             m = Marker()

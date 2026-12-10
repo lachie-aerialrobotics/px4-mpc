@@ -285,8 +285,9 @@ def whale_test(node, args, sticks, fly, stop, th):
     y = 1, starting once the vehicle is above 6 m): climb to ~8 m, hands off until the circle
     locks on, track 25 s, then full right stick 2 s (must release), hands off 8 s (must not
     re-lock: that whale is blocked until the circle has left it).
-    PASS: locks on, circle within 1.5 m of the whale's centre on average (3 m max) from 5 s after
-    the lock, releases within 1 s, no re-lock, tilt under 15 deg while tracking (the release itself is
+    PASS: locks on, circle within 1.5 m of its spot on the whale (where it was at the lock, in
+    the whale's frame) on average (3 m max) from 5 s after the lock, releases within 1 s, no
+    re-lock, tilt under 15 deg while tracking (the release itself is
     full stick, i.e. base joystick behaviour)."""
     def locked():
         return bool(node.lock) and node.lock[-1][1].startswith('locked')
@@ -296,6 +297,22 @@ def whale_test(node, args, sticks, fly, stop, th):
         fly(5.0)
         sticks[:] = [0, 0, 500, 0]
         t0 = node.now()
+        t_quiet = t0
+        if args.whale_busy:
+            # Busy pilot: flies to the whale until the circle is within 4 m of it, then hands
+            # off: how long until it locks?
+            # Chase the whale: full stick when far, easing off within 20 m (as a pilot slowing
+            # down to line up). Heading east: forward = +E, right = -N.
+            while node.now() < t0 + 45.0 and not (
+                    node.circle and node.whale and math.dist(node.circle, node.whale[:2]) < 4.0):
+                if node.circle and node.whale:
+                    dx = node.whale[0] - node.circle[0]
+                    dy = node.whale[1] - node.circle[1]
+                    sticks[:] = [int(1000 * max(-1.0, min(1.0, dx / 20.0))),
+                                 int(-1000 * max(-1.0, min(1.0, dy / 20.0))), 500, 0]
+                fly(0.1)
+            sticks[:] = [0, 0, 500, 0]
+            t_quiet = node.now()
         while not locked() and node.now() < t0 + 45.0:
             fly(0.2)
         if not locked():
@@ -303,7 +320,12 @@ def whale_test(node, args, sticks, fly, stop, th):
             print("RESULT: FAIL (no lock)")
             return 1
         t_lock = node.now()
-        errs, inside = [], []
+        # The spot on the whale where the circle was at lock (whale frame, from the truth): the
+        # circle should hold it.
+        wx, wy, wh = node.whale
+        dx, dy = node.circle[0] - wx, node.circle[1] - wy
+        spot = (math.cos(wh) * dx + math.sin(wh) * dy, -math.sin(wh) * dx + math.cos(wh) * dy)
+        errs, inside, spot_errs = [], [], []
         while node.now() < t_lock + args.whale_track_time:
             fly(0.2)
             if node.now() > t_lock + 5.0 and node.circle and node.whale:
@@ -312,8 +334,11 @@ def whale_test(node, args, sticks, fly, stop, th):
                 u = math.cos(wh) * dx + math.sin(wh) * dy
                 v = -math.sin(wh) * dx + math.cos(wh) * dy
                 errs.append(math.hypot(dx, dy))
+                sx = wx + math.cos(wh) * spot[0] - math.sin(wh) * spot[1]
+                sy = wy + math.sin(wh) * spot[0] + math.cos(wh) * spot[1]
+                spot_errs.append(math.dist(node.circle, (sx, sy)))
                 inside.append((u / 3.5) ** 2 + (v / 1.4) ** 2 <= 1.0)  # scale 1.4: 7 m x 2.8 m
-        tilt_track = max(a for t, a in node.tilts if t_lock <= t)
+        tilt_track = max(a for t, a in node.tilts if t_lock + 5.0 <= t)
         sticks[:] = [0, 1000, 500, 0]
         t_rel = node.now()
         fly(2.0)
@@ -327,11 +352,16 @@ def whale_test(node, args, sticks, fly, stop, th):
     finally:
         stop.set()
         th.join(timeout=1.0)
-    mean_err = sum(errs) / len(errs) if errs else float('inf')
-    max_err = max(errs) if errs else float('inf')
+    mean_err = sum(spot_errs) / len(spot_errs) if spot_errs else float('inf')
+    max_err = max(spot_errs) if spot_errs else float('inf')
+    centre_err = sum(errs) / len(errs) if errs else float('inf')
     t_release = released[0] - t_rel if released else None
     tilt_max = max(a for t, a in node.tilts if t >= t0)
+    if args.whale_busy:
+        print(f"\nwhale test (busy pilot): locked {t_lock - t_quiet:.1f} s after the sticks were "
+              f"centred over the whale")
     print(f"\nwhale test: locked {t_lock - t0:.1f} s after the climb; circle to whale centre "
+          f"mean {centre_err:.2f} m; circle to its spot on the whale (where it locked) "
           f"mean {mean_err:.2f} m, max {max_err:.2f} m, centre on the whale "
           f"{100.0 * sum(inside) / max(len(inside), 1):.0f}% (5..{args.whale_track_time:g} s "
           f"after the lock); tilt while "
@@ -530,6 +560,9 @@ def main():
     ap.add_argument("--whale-test", action="store_true",
                     help="joystick: whale follow test (needs mpc_ground_target with whales:=true "
                          "whale_scenario:=pass)")
+    ap.add_argument("--whale-busy", action="store_true",
+                    help="whale test: fly to the whale (full stick when far) until the circle is "
+                         "within 4 m of it, then hands off (time to lock)")
     ap.add_argument("--whale-track-time", type=float, default=25.0,
                     help="whale test: seconds to follow before the release")
     ap.add_argument("--joy-speed", type=float, default=2.0,

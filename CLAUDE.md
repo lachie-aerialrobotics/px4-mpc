@@ -531,50 +531,69 @@ the detector's tracking: **the contract is a ground mask only**, with no identit
     (PoseArray, for tests).
   - Scenario `pass` (tests): one whale (scale 1.4) heading east at 1.5 m/s along y = 1, starting
     once the vehicle is above 6 m.
-- **`whale_tracker.BlobTracker`** (runs in mpc_ground_target, on each mask):
-  - Connected components, then centroid, axis, length and width from second moments.
-  - "Truncated" blobs (touching unseen cells) count with a large measurement noise and don't
-    update the size.
-  - Greedy gated nearest-neighbour association; a constant-velocity Kalman filter per track.
-  - Confirmed after 3 hits, dropped after 3 s unseen. Heading = body axis, pointed along the
-    velocity.
+- **`whale_tracker.BlobTracker`** (runs in mpc_ground_target, on each mask). The user asked
+  that **no shape be fitted or assumed** (real masks are amorphous; the simulated whales stay
+  ellipses).
+  - Each track keeps a template: the blob's own cells in a body frame that moves with the whale.
+  - Each mask is registered against the template with **point-to-plane ICP on the blob's
+    outline**: whale cells next to *seen* water, so edges cut by the camera's view don't count.
+  - The match distance tightens from 2 m to 0.45 m; damped least squares keeps unconstrained
+    directions at the prediction.
+  - A constant-velocity Kalman filter runs on (x, y, rotation). A cut-off blob counts for less:
+    position std ×2, rotation ×4.
+  - The template is refreshed when the blob is fully in view (or bigger than a cut-off template),
+    placed with the raw ICP pose.
+  - Lessons, each found offline (scratchpad `whale/offline*.py` plus unit tests):
+    - ICP on all cells sees no motion: every grid cell has an exact match at zero shift.
+    - Point-to-point on outline cells reads a 0.3 m shift as 0.05 m: cells on the long sides
+      match exactly, and the informative ends got trimmed as outliers.
+    - With only the rounded head in view, rotation is poorly observed and wandered by up to 60°.
+  - Confirmed after 3 hits, dropped after 3 s unseen. About 1 ms per mask.
 - **`whale_tracker.WhaleFollow`** (in `GroundTarget`): idle → candidate → locked.
-  - **Candidate:** a tracked whale touches the circle and the pilot is in the precise zone.
+  - **Candidate:** a whale cell within the circle's radius, sticks within the precise zone, and
+    the circle moving less than 3 m/s relative to that spot on the whale.
+    - It used to also require aggressiveness β < 0.05. In flight, far-outside fallbacks during
+      manoeuvring held β up for seconds, and the user could hardly lock on.
   - **Lock:** after `whale_capture_time` (0.5 s).
-  - **Locked:** drift velocity α(v_whale + pull) is added to the stick target. α ramps up over
-    `whale_ramp_time` (1 s). pull = `whale_pull_gain` (1.0/s) × (whale point − centre), at most
-    3 m/s. The whale point is set at lock to where the circle is (clamped into 0.4 of the
-    ellipse); the sticks move it, in the whale's frame.
-  - While locked, the aggressiveness β is at least α × `whale_beta` (0.3): harder acceleration
-    with the circle and MPC loosened in step.
-    - Tried first, and failed: extra acceleration alone (1 m/s² with the circle fully
-      enforced). It brought back the line-tilting runaway (vehicle drifted 10 m sideways,
-      51° tilt, guard tripped).
+  - **Locked:** the circle holds **the spot where the pilot left it**, not the whale's centre
+    (the user asked for this).
+    - The spot is a body-frame point, snapped onto the nearest whale cell if it's just off the
+      whale; the sticks move it.
+    - drift = α(spot velocity, translation + rotation, + pull), with pull =
+      `whale_pull_gain` (1.0/s) × (spot − centre), at most 3 m/s. α ramps over
+      `whale_ramp_time` (1 s). β is at least α × `whale_beta` (0.3).
   - **Release:** stick beyond `whale_release_stick` (0.15 of the outer zone). That whale is then
-    blocked until the circle has left it. Losing the track (dropped by the tracker) also
-    releases.
-  - The aggressiveness speeds are relative to the drift, so following a fast whale doesn't
-    loosen the circle.
-  - `whale_follow` turns it on or off; `whale_align_yaw` (off) turns the heading to the
-    whale's.
+    blocked until the circle leaves it, or until the sticks have stayed in the precise zone for
+    2 s (so an accidental release recovers by itself). A dropped track also releases.
+  - `whale_follow` turns it on or off. `whale_align_yaw` (off) turns the heading towards the
+    whale's direction of travel.
 - **RViz:**
   - "Whale mask" (Map, costmap colours), "Whales (truth, camera)", "Whale tracks".
-  - Track colours: blue tracked, yellow candidate, green locked, plus a sphere on the whale point.
+  - Tracked whales are drawn as their template cells (POINTS): blue tracked, yellow candidate,
+    green locked, plus a sphere on the spot.
 - **Status:** `/px4_mpc/whale_lock` (String: idle / candidate N / locked N).
-- **Test:** `mpc_tracking_test.py --whale-test`, with `whales:=true whale_scenario:=pass`.
-  x500 at 2x: lock 1 s after first contact; circle within 0.94 m of the whale centre on average
-  (max 1.8 m, mostly the kept offset); tilt 5° while tracking; released 0.1 s after full stick;
-  no re-lock; 50 Hz. Aggressive script with 6 random whales: PASS.
-- **More aggressive follow** (same day), scenario `wander` (as `pass`, then after 20 s it
-  wanders: speed mean 2.5 m/s, turn sigma 0.1 rad/s, tau 8 s), 45 s locked, seeds 1 and 2:
+- **Tests:** `mpc_tracking_test.py --whale-test` with `whales:=true
+  whale_scenario:=pass|wander`, plus `--whale-busy` and `--whale-track-time`. The scenario
+  `wander` is `pass`, then after 20 s it wanders (speed mean 2.5 m/s, turn sigma 0.1 rad/s).
+  - The score is the circle's distance to its spot, measured in the true whale frame.
+  - `--whale-busy`: fly to the whale with the stick ∝ distance / 20 m (full stick far away), then
+    let go at 4 m.
+  - The first two busy-pilot patterns were test bugs, not controller faults:
+    - One-second left/right reversals: with acceleration limited, they drift (offline repro).
+    - A bang-bang chase: it overshot by its braking distance.
+  - Results, x500 at 2x, shape-free tracker:
 
-  | | Mean from centre | Max | Centre on whale | Hit point outside |
-  |---|---|---|---|---|
-  | Before | 1.38 / 0.87 m | 2.45 / 2.55 m | 82% / 100% | about 4% |
-  | After | 0.36 / 0.45 m | 1.0 / 1.35 m | 100% | 7–11% |
+    | Test | Result |
+    |---|---|
+    | pass | spot 0.48 m mean / 0.68 m max |
+    | wander, seeds 1 and 2 | spot 0.55 / 0.96 m and 0.68 / 1.18 m |
+    | busy, two runs | lock 0.4 s after the sticks were centred (old controller: 1.5 s, then FAIL on the spot); spot 0.1 / 0.24 m |
+    | Aggressive script with 6 random whales | PASS |
 
-  Tilt while tracking 8° both. Tracker `accel_noise` 1.0 (was 0.5).
-  `--whale-track-time` sets the follow time in the test.
+  - Tilt while tracking 1–9°; release 0.05–0.1 s.
+- **Earlier tuning, kept:** whale_beta replaced extra acceleration alone, which brought back the
+  runaway (10 m sideways drift, 51° tilt). The wander test before/after that tuning: mean from
+  centre 1.38 / 0.87 m → 0.36 / 0.45 m.
 - **RViz follows the vehicle:**
   - The base node broadcasts TF map → `base_link` (pose) and map → `base_follow` (position
     only, map axes) at 25 Hz.

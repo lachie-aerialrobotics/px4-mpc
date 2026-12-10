@@ -364,7 +364,7 @@ class GroundTarget(StickCarrot):
         outer = max(m_h - m_p, m_y - m_p, 0.0) / max(1.0 - m_p, 1e-6)  # 0..1 beyond the zone
         b_stick = outer * outer  # as shape()
         self.follow.update(t, dt, cfg.get('whales'), self.position[:2], cfg['target_radius'],
-                           self.yaw, target[:2], outer, self.beta,
+                           self.yaw, target[:2], outer, self.velocity[:2],
                            align_yaw=cfg.get('whale_align_yaw', False),
                            max_yaw_rate=cfg['precise_yaw_rate'])
         v_p, v_max = cfg['precise_speed'], max(cfg['max_speed'], cfg['precise_speed'] + 1e-3)
