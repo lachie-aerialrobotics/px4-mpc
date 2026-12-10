@@ -279,8 +279,9 @@ def joystick_test(node, args, wall):
     # (label, sticks, axis (ENU unit), commanded speed). Yaw stays 0 (facing east): forward = +E,
     # right = -N, up = +U.
     max_speed, max_climb = args.joy_speed, args.joy_climb
-    steps = [("forward (pitch)", [1000, 0, 500, 0], (1, 0, 0), max_speed),
-             ("right (roll)", [0, 1000, 500, 0], (0, -1, 0), max_speed),
+    k = int(round(1000 * args.stick_level))
+    steps = [("forward (pitch)", [k, 0, 500, 0], (1, 0, 0), max_speed),
+             ("right (roll)", [0, k, 500, 0], (0, -1, 0), max_speed),
              ("climb (throttle)", [0, 0, 1000, 0], (0, 0, 1), max_climb)]
     results = []
     if args.stick_script:
@@ -430,7 +431,10 @@ def main():
                     help="joystick: fly the AGGRESSIVE stick sequence instead of the steps")
     ap.add_argument("--stick-time", type=float, default=3.0, help="joystick: seconds of full stick")
     ap.add_argument("--release-time", type=float, default=6.0, help="joystick: seconds after release")
-    ap.add_argument("--joy-speed", type=float, default=2.0, help="joystick: MPC joystick_max_speed")
+    ap.add_argument("--joy-speed", type=float, default=2.0,
+                    help="joystick: horizontal speed the stick steps command (for t90)")
+    ap.add_argument("--stick-level", type=float, default=1.0,
+                    help="joystick: horizontal stick deflection of the steps (0..1)")
     ap.add_argument("--joy-climb", type=float, default=1.0, help="joystick: MPC joystick_max_climb")
     ap.add_argument("--node", default="mpc_quadrotor",
                     help="MPC node name (mpc_ground_target for the ground-target MPC)")

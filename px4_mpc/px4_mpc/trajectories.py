@@ -262,10 +262,17 @@ class GroundTarget(StickCarrot):
     def __init__(self, centre, height, yaw, t, angle):
         super().__init__(np.array([centre[0], centre[1], height], dtype=float), yaw, t)
         self.angle = float(angle)
-        self.manoeuvre = False  # see update()
-        # Stick input relative to the circle's motion, for display: a horizontal vector scaled so
-        # that the manoeuvre threshold is the circle's radius (see update()).
+        # Aggressiveness, 0 = precise (circle enforced, geometric limits) .. 1 = base joystick
+        # (circle off, joystick limits); see update(). beta_hold / beta_force are set by the node
+        # from the measured hit point (no lowering while outside / fallback).
+        self.beta = 0.0
+        self.beta_hold = False
+        self.beta_force = False
+        # Shaped stick input, for display: horizontal vector, radius x stick / precise_stick, so
+        # the circle's edge is where the precise zone ends (see update()).
         self.input_vector = np.zeros(2)
+        self._stick_mag = (0.0, 0.0)  # (horizontal, yaw) stick magnitude after the deadband
+        self.fast_brake = False  # slowing down from above precise_speed (see update())
 
     @classmethod
     def from_vehicle_reference(cls, position, yaw, t, angle):
@@ -276,6 +283,7 @@ class GroundTarget(StickCarrot):
 
     G = 9.81
     LEASH_STOPS = False
+    YAW_ACC_FAST = 4.0  # [rad/s^2] yaw acceleration at beta = 1 (about a step, like the base)
 
     def limits(self, height, radius, tilt_share):
         """(max acceleration [m/s^2], max yaw acceleration [rad/s^2]) the circle allows.
@@ -292,48 +300,100 @@ class GroundTarget(StickCarrot):
         L = max(h / math.tan(self.angle), 0.3)
         return a_max, a_max / L
 
-    def update(self, t, sticks, cfg, vehicle_position, vehicle_velocity):
-        """As StickCarrot.update, in two stages. cfg also holds target_radius, tilt_share,
-        manoeuvre_accel, manoeuvre_speed_change and manoeuvre_yaw_rate_change.
+    @staticmethod
+    def shape(m, m_p, v_p, v_max):
+        """Stick magnitude m (0..1, after the deadband) -> (speed, beta_stick). Precise zone
+        m <= m_p: v_p (m / m_p)^2 (fine control near centre), beta 0. Beyond: linear to v_max at
+        full stick, beta 0 -> 1."""
+        m = min(max(m, 0.0), 1.0)
+        if m <= m_p:
+            return v_p * (m / m_p) ** 2, 0.0
+        b = (m - m_p) / max(1.0 - m_p, 1e-6)
+        return v_p + b * (max(v_max, v_p) - v_p), b
 
-        Precise (small corrections): acceleration and yaw acceleration limited to what the circle
-        allows (limits()), leash at most the radius; the controller enforces the circle.
-        Manoeuvre: entered when the sticks ask for a velocity more than manoeuvre_speed_change
-        from the circle's current one (or a yaw rate more than manoeuvre_yaw_rate_change from
-        its current one), which includes releasing the sticks at speed. The circle then
-        accelerates / brakes at manoeuvre_accel, yaw rate steps, normal leash; the controller lets
-        the hit point leave the circle. Ends once the circle has reached the commanded velocity
-        and yaw rate (within a fifth of the thresholds).
+    def stick_targets(self, sticks, cfg):
+        """As StickCarrot.stick_targets with shaped horizontal speed and yaw rate (shape())."""
+        if sticks is None:
+            roll = pitch = yaw = thr = 0.0
+        else:
+            roll, pitch, yaw, thr = (_deadband(s, cfg['deadband']) for s in sticks)
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        forward, right = np.array([c, s, 0.0]), np.array([s, -c, 0.0])
+        horizontal = pitch * forward + roll * right
+        m = np.linalg.norm(horizontal)
+        m_p = cfg['precise_stick']
+        speed, _ = self.shape(m, m_p, cfg['precise_speed'], cfg['max_speed'])
+        target = np.array([0.0, 0.0, cfg['max_climb'] * thr])
+        if m > 1e-9:
+            target += speed * horizontal / m
+        rate, _ = self.shape(abs(yaw), m_p, cfg['precise_yaw_rate'], cfg['max_yaw_rate'])
+        self._stick_mag = (min(m, 1.0), abs(yaw))
+        return target, -math.copysign(rate, yaw)  # ENU yaw is counter-clockwise positive
+
+    def update(self, t, sticks, cfg, vehicle_position, vehicle_velocity):
+        """As StickCarrot.update, blended by the aggressiveness beta (0 .. 1).
+
+        cfg also holds target_radius, tilt_share, precise_stick, precise_speed,
+        precise_yaw_rate and blend_time.
+
+        beta's target is the largest of: how far the sticks are beyond the precise zone
+        (precise_stick .. full), how far the circle's speed is above precise_speed (towards
+        max_speed), and, while slowing down from above precise_speed, sqrt(speed still to shed /
+        max_speed), so letting go at speed brakes firmly all the way to the stop. beta moves towards it at most
+        1 / blend_time per second; it doesn't fall while beta_hold (hit point outside the
+        circle) and is 1 while beta_force (fallback).
+
+        beta scales: acceleration from the circle's geometric limit (limits()) to max_accel (the
+        base joystick's), yaw acceleration from geometric to YAW_ACC_FAST, the leash from the
+        radius to the joystick leash. The node blends the MPC with the same beta.
         """
         dt = max(0.0, min(float(t) - self.t, 0.5))
-        target, target_yaw_rate = self.stick_targets(sticks, cfg)
-        dv_vec = target[:2] - self.velocity[:2]
-        dv = np.linalg.norm(dv_vec)
-        dw = abs(target_yaw_rate - self.yaw_rate)
-        # Display vector: the commanded velocity change, length = radius x (how far towards the
-        # manoeuvre threshold, speed or yaw rate, whichever is further), so it reaches the circle
-        # exactly where a manoeuvre starts. Pure yaw input points sideways (left = anticlockwise).
-        ratio = max(dv / cfg['manoeuvre_speed_change'], dw / cfg['manoeuvre_yaw_rate_change'])
-        if dv > 0.05:
-            direction = dv_vec / dv
+        target, _ = self.stick_targets(sticks, cfg)
+        m_h, m_y = self._stick_mag
+        m_p = cfg['precise_stick']
+        b_stick = max(self.shape(m_h, m_p, 0.0, 0.0)[1], self.shape(m_y, m_p, 0.0, 0.0)[1])
+        v_p, v_max = cfg['precise_speed'], max(cfg['max_speed'], cfg['precise_speed'] + 1e-3)
+        speed = np.linalg.norm(self.velocity[:2])
+        b_speed = min(max((speed - v_p) / (v_max - v_p), 0.0), 1.0)
+        # Slowing down from above precise_speed: keep braking firmly to the end (sqrt: still 0.3
+        # of the way to the joystick's braking at a tenth of max speed left), not at the gentle
+        # precise limit for the last precise_speed. Brakes from within the precise zone stay
+        # precise.
+        excess = speed - np.linalg.norm(target[:2])
+        if speed > v_p and excess > 0.1:
+            self.fast_brake = True
+        elif excess < 0.05:
+            self.fast_brake = False
+        b_brake = math.sqrt(min(max(excess, 0.0) / v_max, 1.0)) if self.fast_brake else 0.0
+        goal = max(b_stick, b_speed, b_brake)
+        if self.beta_force:
+            goal = 1.0
+        elif self.beta_hold:
+            goal = max(goal, self.beta)
+        step = dt / max(cfg['blend_time'], 1e-3)
+        self.beta += max(-step, min(step, goal - self.beta))
+        if self.beta_force:
+            self.beta = 1.0
+        beta = self.beta
+
+        # Display: the stick (horizontal, or yaw sideways if larger), circle edge = precise_stick.
+        if m_h >= m_y and m_h > 0.0:
+            direction = target[:2] / max(np.linalg.norm(target[:2]), 1e-9)
+            mag = m_h
         else:
-            side = math.copysign(1.0, target_yaw_rate - self.yaw_rate)
+            side = math.copysign(1.0, -(sticks[2] if sticks is not None else 0.0))
             direction = side * np.array([-math.sin(self.yaw), math.cos(self.yaw)])
-        self.input_vector = cfg['target_radius'] * ratio * direction
-        if dv > cfg['manoeuvre_speed_change'] or dw > cfg['manoeuvre_yaw_rate_change']:
-            self.manoeuvre = True
-        elif (self.manoeuvre and dv < 0.2 * cfg['manoeuvre_speed_change']
-              and dw < 0.2 * cfg['manoeuvre_yaw_rate_change']):
-            self.manoeuvre = False
+            mag = m_y
+        self.input_vector = cfg['target_radius'] * mag / m_p * direction
+
+        a_geo, yaw_acc_geo = self.limits(self.position[2], cfg['target_radius'], cfg['tilt_share'])
+        a_fast = cfg['max_accel'] if cfg['max_accel'] > 0.0 else a_geo
+        a_geo = min(a_geo, a_fast)
         cfg = dict(cfg)
-        if self.manoeuvre:
-            cfg['max_accel'] = cfg['manoeuvre_accel']
-            yaw_acc_max = 1e9  # yaw rate steps
-        else:
-            a_max, yaw_acc_max = self.limits(self.position[2], cfg['target_radius'],
-                                             cfg['tilt_share'])
-            cfg['max_accel'] = min(cfg['max_accel'], a_max) if cfg['max_accel'] > 0.0 else a_max
-            cfg['leash'] = min(cfg['leash'], cfg['target_radius'])
+        cfg['max_accel'] = a_geo + beta * (a_fast - a_geo)
+        yaw_acc_max = yaw_acc_geo + beta * max(self.YAW_ACC_FAST - yaw_acc_geo, 0.0)
+        r = cfg['target_radius']
+        cfg['leash'] = r + beta * max(cfg['leash'] - r, 0.0)
         # The carrot is compared with (leash) and reset to (brake on release) where a level
         # vehicle at the vehicle's position and the circle's heading would point.
         L = max(vehicle_position[2], 0.0) / math.tan(self.angle)

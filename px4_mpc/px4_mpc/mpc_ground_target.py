@@ -14,10 +14,15 @@ RViz (/px4_mpc/ground_target, MarkerArray): the line from the vehicle and its hi
 inside the circle, red outside), the circle and its heading arrow, and the predicted hit points
 over the MPC horizon (orange).
 
-The ground-target reference is limited to what the circle allows (GroundTarget.limits: acceleration
-and yaw acceleration from the tilt the radius permits at the current height), the leash to the
-radius, and if the hit point still ends up target_fallback radii out the MPC tracks the reference
-position (constraint off) until it is back inside.
+Two stages, blended by an aggressiveness beta (GroundTarget.update):
+  precise (beta 0)  sticks within precise_stick of full: circle speed ~ stick^2 up to
+                    precise_speed, acceleration and yaw acceleration limited to what the circle
+                    allows (GroundTarget.limits), leash = radius, circle enforced.
+  fast (beta -> 1)  stick beyond precise_stick (or the circle still faster than precise_speed):
+                    speed up to joystick_max_speed, acceleration up to joystick_max_accel (the base
+                    joystick's), and the MPC's cost blends to the base cost (circle loosened).
+beta changes at most 1 / blend_time per second and doesn't fall while the hit point is outside.
+If the hit point gets target_fallback radii out, beta is forced to 1 until it is back inside.
 
 In the other modes (hover / circle / joystick) the constraint is off: the base cost on a model with
 rate-loop lag. The line and hit point are still drawn.
@@ -99,9 +104,10 @@ class GroundTargetMPC(QuadrotorMPC):
         t = self.tunables
         return dict(cfg, target_radius=float(t['target_radius']),
                     tilt_share=float(t['target_tilt_share']),
-                    manoeuvre_accel=float(t['manoeuvre_accel']),
-                    manoeuvre_speed_change=float(t['manoeuvre_speed_change']),
-                    manoeuvre_yaw_rate_change=float(t['manoeuvre_yaw_rate_change']))
+                    precise_stick=float(t['precise_stick']),
+                    precise_speed=float(t['precise_speed']),
+                    precise_yaw_rate=float(t['precise_yaw_rate']),
+                    blend_time=float(t['blend_time']))
 
     def model_acceleration_extra(self):
         v = self.vehicle_local_velocity
@@ -128,7 +134,9 @@ class GroundTargetMPC(QuadrotorMPC):
         self.chattering = False
         self.chatter_count = 0
         self.fallback = True
-        self.mpc.set_pointing(False)
+        self.mpc.set_blend(1.0)
+        if isinstance(self.trajectory, GroundTarget):
+            self.trajectory.beta_force = True
         self.mpc.ocp_solver.reset()
         try:
             u, x = self.mpc.solve(x0)
@@ -177,17 +185,18 @@ class GroundTargetMPC(QuadrotorMPC):
                                   'ground_target: share of the tilt the circle allows (radius, '
                                   'height, line angle) that the stick reference may use to '
                                   'accelerate and yaw; limits joystick_max_accel'),
-            'manoeuvre_accel': (self.px4_limits['MPC_ACC_HOR_MAX'], 0.5,
-                                self.px4_limits['MPC_ACC_HOR_MAX'],
-                                'ground_target: circle acceleration / braking in manoeuvre stage '
-                                '[m/s^2] (hit point may leave the circle); default and max = PX4 '
-                                'MPC_ACC_HOR_MAX'),
-            'manoeuvre_speed_change': (1.0, 0.1, 20.0,
-                                       'ground_target: commanded change in circle velocity [m/s] '
-                                       'that starts a manoeuvre (smaller = precise stage)'),
-            'manoeuvre_yaw_rate_change': (0.3, 0.05, 5.0,
-                                          'ground_target: commanded change in yaw rate [rad/s] '
-                                          'that starts a manoeuvre'),
+            'precise_stick': (0.6, 0.1, 1.0,
+                              'ground_target: stick deflection (fraction, after the deadband) up '
+                              'to which the circle is enforced (precise zone); beyond it the '
+                              'controller blends towards the base joystick mode at full stick'),
+            'precise_speed': (2.0, 0.1, 10.0,
+                              'ground_target: circle speed [m/s] at the edge of the precise zone '
+                              '(speed ~ stick^2 inside it, for fine control)'),
+            'precise_yaw_rate': (0.3, 0.05, 2.0,
+                                 'ground_target: yaw rate [rad/s] at the edge of the precise zone'),
+            'blend_time': (1.0, 0.1, 5.0,
+                           'ground_target: time [s] for the aggressiveness to go from precise to '
+                           'base joystick (and back); larger = gentler'),
             'target_fallback': (2.5, 1.0, 20.0,
                                 'ground_target: if the hit point gets this many radii from the '
                                 'centre, track the level reference position instead (base MPC) '
@@ -242,31 +251,30 @@ class GroundTargetMPC(QuadrotorMPC):
         t = self.tunables
         target = isinstance(self.trajectory, GroundTarget)
         if target:
-            # Tracking (constraint off, base MPC on the level reference) during a manoeuvre, or
-            # when the hit point is far outside (fallback). The constraint comes back only once the
-            # hit point is inside the circle: switched on outside it, its quickest "fix" is to tilt
-            # the line, which flies the vehicle the wrong way (the runaway). It also waits for the
-            # vehicle to have caught up with the reference's velocity (e.g. still braking).
-            manoeuvre = self.trajectory.manoeuvre
+            # Fallback: the hit point far outside the circle -> base MPC (blend 1) until it's back
+            # inside and the vehicle has caught up with the reference's velocity.
             settled = np.linalg.norm(self.vehicle_local_velocity[:2] - ref['v'][0, :2]) < 0.5
-            if not self.fallback and (manoeuvre or self.hit_ratio > float(t['target_fallback'])):
+            if not self.fallback and self.hit_ratio > float(t['target_fallback']):
                 self.fallback = True
-                self.get_logger().info('ground target: ' + (
-                    'manoeuvre, circle constraint off' if manoeuvre else
-                    'hit point far outside the circle, tracking the reference position'))
-            elif self.fallback and not manoeuvre and settled and self.hit_ratio < 1.0:
+                self.get_logger().info('ground target: hit point far outside the circle, '
+                                       'tracking the reference position')
+            elif self.fallback and settled and self.hit_ratio < 1.0:
                 self.fallback = False
-                self.get_logger().info('ground target: hit point inside, circle constraint on')
-            self.mpc.set_pointing(not self.fallback)
-        if target and not self.fallback:
+                self.get_logger().info('ground target: hit point inside, blending back')
+            # The aggressiveness (GroundTarget.update) doesn't fall while the hit point is
+            # outside the circle: tightening the circle around an outside hit point makes tilting
+            # the line its quickest "fix", which flies the vehicle the wrong way (the runaway).
+            self.trajectory.beta_hold = self.hit_ratio > 1.0
+            self.trajectory.beta_force = self.fallback
+            blend = 1.0 if self.fallback else self.trajectory.beta
+            self.mpc.set_blend(blend)
             centres = ((ref['target'] - origin) @ R_ref)[:, :2]  # MPC frame
-            radius = float(t['target_radius'])
+            radius = MultirotorPointingMPC.circle_radius(float(t['target_radius']), self.mpc.blend)
+            # The tilt limit stays on at every blend (manoeuvres reached 45 deg without it).
             cos_tilt = math.cos(math.radians(float(t['max_tilt_deg'])))
         else:
             centres, radius = np.zeros((n, 2)), MultirotorPointingMPC.INACTIVE_RADIUS
-            # The tilt limit stays on in every ground-target stage (manoeuvres reached 45 deg).
-            cos_tilt = (math.cos(math.radians(float(t['max_tilt_deg']))) if target
-                        else MultirotorPointingMPC.INACTIVE_COS_TILT)
+            cos_tilt = MultirotorPointingMPC.INACTIVE_COS_TILT
         # Ground z = 0 in the world (PX4's local origin is on the ground in SITL).
         extra = MultirotorPointingMPC.pointing_params(
             n, centres, radius, -origin[2], self.line_angle, cos_tilt,
@@ -338,8 +346,9 @@ class GroundTargetMPC(QuadrotorMPC):
         path = marker(2, Marker.LINE_STRIP, (1.0, 0.5, 0.0, 1.0), (0.04, 0.0, 0.0))
         path.points = [_point(p + [0.0, 0.0, 0.01]) for p, h in zip(pred, pred_hits) if h]
 
-        # Cyan: precise stage (constraint on). Orange: manoeuvre / constraint off.
-        rgba = (1.0, 0.55, 0.0, 1.0) if self.fallback else (0.0, 0.8, 1.0, 1.0)
+        # Cyan: precise (blend 0) -> orange: base joystick (blend 1, or fallback).
+        b = 1.0 if self.fallback else (target.beta if target is not None else 0.0)
+        rgba = (b, 0.8 - 0.25 * b, 1.0 - b, 1.0)
         circle = marker(3, Marker.LINE_STRIP, rgba, (0.05, 0.0, 0.0))
         arrow = marker(4, Marker.ARROW, rgba, (0.03, 0.07, 0.1))  # heading (thin)
         centre = marker(5, Marker.SPHERE, rgba, (0.08, 0.08, 0.08))
@@ -350,8 +359,8 @@ class GroundTargetMPC(QuadrotorMPC):
             u = np.array([math.cos(target.yaw), math.sin(target.yaw), 0.0])
             arrow.points = [_point(c), _point(c + radius * u)]
             centre.pose.position = _point(c)
-            # Stick input arrow (commanded change of the circle's velocity / yaw rate), scaled so
-            # it reaches the circle's edge where a manoeuvre starts: green inside, red beyond.
+            # Stick input arrow (stick direction and deflection), scaled so it reaches the
+            # circle's edge at the end of the precise zone: green inside, red beyond.
             iv = np.append(target.input_vector, 0.0)
             beyond = np.linalg.norm(iv) > radius
             inp = marker(6, Marker.ARROW, (0.9, 0.1, 0.1, 1.0) if beyond else (0.1, 0.8, 0.1, 1.0),

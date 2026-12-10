@@ -2,6 +2,8 @@
 states + the body line's ground point).
 
 Adds to the base MPC:
+  blend       0 (ground target) .. 1 (base cost), set_blend: the ground-target terms below are
+              scaled by (1 - blend) and the position weights go from anchor to pos.
   cost        the ground point's distance from the circle centre (2 residuals, metres), weights
               'pointing' (stages) and 'pointing_terminal'. While the ground target is active the
               horizontal position weights drop to 'anchor' / 'anchor_terminal' (on the level
@@ -14,7 +16,7 @@ Adds to the base MPC:
                 tilt    tilt <= max tilt                       (fixed cost TILT_SLACK)
                 line    the line keeps pointing at the ground  (fixed cost TILT_SLACK)
 The rate-loop lag time constants are parameters (stage params), not weights.
-With the target inactive (set_pointing(False)) the pointing weights are zero, the radius and tilt
+With the target inactive (blend 1, set_pointing(False)) the pointing weights are zero, the radius and tilt
 limit are huge, and this is the base MPC on a model with rate lag.
 """
 
@@ -36,7 +38,7 @@ class MultirotorPointingMPC(MultirotorRateMPC):
     NH = 3
 
     def __init__(self, model):
-        self.pointing_active = False
+        self.blend = 1.0  # 0 = ground target, 1 = base cost (target inactive); see set_blend
         super().__init__(model)
 
     def initial_state(self):
@@ -57,26 +59,29 @@ class MultirotorPointingMPC(MultirotorRateMPC):
         return y, cs.vertcat(x - r[0:10], e)
 
     def cost_weights(self):
+        """Blend between the ground-target cost (blend 0) and the base cost (blend 1): position
+        weights anchor -> pos, terminal level-attitude weight tilt_terminal -> base, pointing
+        weights x (1 - blend). Inactive target = blend 1."""
         w = self.weights
         Q_mat, R_mat, Q_e = self.weight_matrices(w)
-        if self.pointing_active:
-            Q_mat[0, 0] = Q_mat[1, 1] = 2 * w['anchor']
-            Q_e[0, 0] = Q_e[1, 1] = 2 * w['anchor_terminal']
-            # The plan must end level. Otherwise pitching nose-up is the quickest way to fling the
-            # hit point forward (and nose-down to pull it back) over a 1 s horizon, though it
-            # accelerates the vehicle the wrong way: positive feedback, the runaway seen in
-            # flight. Level at the horizon's end, the terminal hit point is where a level vehicle
-            # points, which only moving can fix.
-            Q_e[7, 7] = Q_e[8, 8] = 2 * w['tilt_terminal']
-            wp, wp_e = w['pointing'], w['pointing_terminal']
-        else:
-            wp = wp_e = 0.0
+        k = 1.0 - self.blend  # ground-target share
+        Q_mat[0, 0] = Q_mat[1, 1] = 2 * (k * w['anchor'] + self.blend * w['pos'])
+        Q_e[0, 0] = Q_e[1, 1] = 2 * (k * w['anchor_terminal'] + self.blend * w['pos_terminal'])
+        # The plan must end level. Otherwise pitching nose-up is the quickest way to fling the hit
+        # point forward (and nose-down to pull it back) over a 1 s horizon, though it accelerates
+        # the vehicle the wrong way: positive feedback, the runaway seen in flight. Level at the
+        # horizon's end, the terminal hit point is where a level vehicle points, which only
+        # moving can fix.
+        Q_e[7, 7] = Q_e[8, 8] = 2 * k * w['tilt_terminal']
+        wp, wp_e = k * w['pointing'], k * w['pointing_terminal']
         W = scipy.linalg.block_diag(Q_mat, R_mat, 2 * wp * np.eye(2))
         W_e = scipy.linalg.block_diag(Q_e, 2 * wp_e * np.eye(2))
         return W, W_e
 
     def slack_costs(self):
-        return np.array([self.weights['circle_slack'], self.TILT_SLACK, self.TILT_SLACK])
+        k = 1.0 - self.blend
+        return np.array([max(k * self.weights['circle_slack'], 1.0), self.TILT_SLACK,
+                         self.TILT_SLACK])
 
     def configure_ocp(self, ocp):
         ocp.code_export_directory = 'c_generated_code_pointing'
@@ -101,10 +106,25 @@ class MultirotorPointingMPC(MultirotorRateMPC):
             self.ocp_solver.cost_set(i, 'zu', s)
             self.ocp_solver.cost_set(i, 'Zu', s)
 
-    def set_pointing(self, active):
-        if active != self.pointing_active:
-            self.pointing_active = active
+    BLEND_STEP = 0.02  # weights are re-sent when the blend moves this much (or reaches 0 / 1)
+
+    def set_blend(self, blend):
+        """Ground target (0) .. base cost (1), continuously. The circle's radius is blended by
+        the caller (circle_radius)."""
+        blend = min(max(float(blend), 0.0), 1.0)
+        if (abs(blend - self.blend) >= self.BLEND_STEP
+                or (blend != self.blend and blend in (0.0, 1.0))):
+            self.blend = blend
             self.apply_weights()
+
+    def set_pointing(self, active):
+        self.set_blend(0.0 if active else 1.0)
+
+    @classmethod
+    def circle_radius(cls, radius, blend):
+        """The constraint's radius at a blend: r / (1 - blend), inactive near 1."""
+        k = 1.0 - blend
+        return radius / k if k > radius / cls.INACTIVE_RADIUS else cls.INACTIVE_RADIUS
 
     @staticmethod
     def pointing_params(n, centres, radius, ground_z, angle, cos_tilt_max, tau_rp, tau_yaw,

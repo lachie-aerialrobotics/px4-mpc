@@ -432,6 +432,7 @@ Results:
   points), drawn in RViz as "Circle track".
 
 ### Two-stage ground target (2026-12-10; previous controller tagged `ground-target-v1`)
+- *The binary stages below were replaced by a continuous blend, see "Blended aggressiveness".*
 - **Stages** (`GroundTarget.update`, mode switching in `mpc_ground_target.set_mpc_params`):
   - **Precise:** geometry-limited acceleration and yaw acceleration, leash at most the radius,
     circle constraint on.
@@ -464,3 +465,45 @@ Results:
   - Aggressive script: PASS, but tilt reached 51° (p95 32°): the 30° limit is soft.
   - Base regression: PASS. W5 D2 overshoot 0.36–0.45 m, the same on the `base-mpc` tag code,
     so that's the base MPC, not these changes.
+
+### Blended aggressiveness (2026-12-10; replaces the binary manoeuvre switch)
+- **Why:** the 1 m/s switch threshold was 10% of the stick at 10 m/s full scale, so the circle was
+  easy to punch out of. The jump to 5 m/s² plus the weights switching all at once gave large
+  pitch and roll overshoots (aggressive script: 51° tilt).
+- **Stick shaping** (`GroundTarget.stick_targets` / `shape`): the precise zone is stick ≤
+  `precise_stick` (0.6, after the deadband). In it, speed = `precise_speed` (2 m/s) × (m/m_p)²
+  and yaw rate goes up to `precise_yaw_rate` (0.3 rad/s). Beyond it, both rise linearly to
+  `joystick_max_speed` / `joystick_max_yaw_rate`.
+- **β (0 = precise, 1 = base joystick):** the largest of:
+  - the stick beyond the precise zone;
+  - the circle's speed above precise_speed;
+  - while braking from above precise_speed, sqrt(speed still to shed / max speed), so it keeps
+    braking firmly all the way to the stop.
+
+  β changes at most 1/`blend_time` (1 s) per second, doesn't fall while the hit point is outside
+  the circle (`beta_hold`), and is forced to 1 in fallback (`beta_force`).
+- **β scales:**
+  - acceleration from the geometric limit to `joystick_max_accel` (3, the base joystick's;
+    `manoeuvre_accel` was removed);
+  - yaw acceleration from the geometric limit to 4 rad/s²;
+  - the leash from the radius to `joystick_leash`.
+- **MPC** (`MultirotorPointingMPC.set_blend`):
+  - xy position weights go from anchor to pos (stage and terminal);
+  - pointing, terminal-tilt and circle-slack costs are multiplied by (1−β);
+  - circle radius r/(1−β) (`circle_radius`), inactive near 1;
+  - weights are re-sent only when β moves by 0.02.
+
+  The tilt limit and the guarded solve are unchanged.
+- **RViz:** the arrow is the stick itself; the circle's edge is the end of the precise zone. The
+  circle colour blends cyan to orange with β.
+- **Test option:** `mpc_tracking_test.py --stick-level` sets a partial horizontal deflection for
+  the steps.
+- **Results** (x500 at 2x):
+
+  | Run | Result |
+  |---|---|
+  | Aggressive script | PASS, tilt max 32° (p95 29°), rms rates 0.62. Base joystick on the same script: 35° / 27° / 0.67 |
+  | Full stick, 10 m/s | t90 3.3 s, stops in about 20 m, drift in the last 2 s 0.3 m |
+  | 55% stick (1.4 m/s) | t90 0.95 s, overshoot 3–4 cm, hit point inside 100% (≤ 0.7 r) |
+  | 35% stick (0.43 m/s) | tilt ≤ 5° |
+  | Base regression | PASS |
