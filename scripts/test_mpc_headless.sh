@@ -3,7 +3,8 @@
 # no QGroundControl and no windows. Auto-arms into Offboard, flies a setpoint sequence,
 # prints tracking metrics, and always tears everything down.
 #
-# Usage: test_mpc_headless.sh [--speed N] [--hold S] [--tol M] [--no-build] [--mpc-arg K:=V]...
+# Usage: test_mpc_headless.sh [--speed N] [--hold S] [--tol M] [--no-build] [--model M] [--circle]
+#                              [--mpc-arg K:=V]... [--test-arg ARG]...
 #   --speed N   simulation speed factor (PX4_SIM_SPEED_FACTOR), default 4. Everything runs on
 #               Gazebo's sim time, but nothing makes Gazebo wait for the MPC: if one MPC update
 #               takes longer than 20/N ms of wall time, it falls behind and controls less often.
@@ -13,13 +14,17 @@
 #   --hold S    seconds per setpoint (default 10; e.g. 6 for a quicker run)
 #   --tol M     pass tolerance in metres (default 0.3)
 #   --no-build  skip `make px4_sitl` (by default it runs and is a no-op if nothing changed)
+#   --model M   x500 (default) or tricopter_base; see sim_models.sh
+#   --circle    fly the circle trajectory test instead of the setpoint steps
+#   --test-arg ARG  extra argument for mpc_tracking_test.py (repeatable), e.g.
+#               --circle --test-arg --radius --test-arg 3 --test-arg --yaw-mode --test-arg tangent
 #   --mpc-arg K:=V  extra launch argument for mpc_quadrotor_launch.py (repeatable), e.g.
 #               --mpc-arg thrust_scale:=0.8 --mpc-arg disturbance_time_constant:=0
 #               (a model-mismatch run with the disturbance estimator off)
 # Exit code: 0 pass, 1 tracking fail, 2 setup/startup error.
 # Logs and the trajectory CSV go to ~/px4_ws/test_logs/<timestamp>/.
 
-SPEED=4; HOLD=10; TOL=0.3; BUILD=1; MPC_ARGS=()
+SPEED=4; HOLD=10; TOL=0.3; BUILD=1; MPC_ARGS=(); MODEL_ARG=x500; TEST_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --speed) SPEED="$2"; shift 2 ;;
@@ -27,11 +32,16 @@ while [ $# -gt 0 ]; do
         --tol) TOL="$2"; shift 2 ;;
         --no-build) BUILD=0; shift ;;
         --mpc-arg) MPC_ARGS+=("$2"); shift 2 ;;
+        --model) MODEL_ARG="$2"; shift 2 ;;
+        --circle) TEST_ARGS+=(--trajectory circle); shift ;;
+        --test-arg) TEST_ARGS+=("$2"); shift 2 ;;
         *) echo "unknown option: $1"; exit 2 ;;
     esac
 done
 
 SCRIPTS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+source "$SCRIPTS/sim_models.sh"
+MODEL="$(sim_model_name "$MODEL_ARG")"
 PX4_DIR="$HOME/px4_ws/PX4-Autopilot-AAM"
 PX4_BUILD="$PX4_DIR/build/px4_sitl_default"
 LOG_DIR="$HOME/px4_ws/test_logs/$(date +%Y%m%d_%H%M%S)"
@@ -81,16 +91,16 @@ if [ $BUILD = 1 ]; then
 fi
 rm -f /tmp/px4-sock-* /tmp/px4_lock-*
 
-log "starting XRCE agent, PX4 + headless Gazebo (speed x$SPEED), MPC node (sim time)"
+log "starting XRCE agent, PX4 + headless Gazebo (speed x$SPEED, $MODEL), MPC node (sim time)"
 "$HOME/.local/bin/MicroXRCEAgent" udp4 -p 8888 >"$LOG_DIR/agent.log" 2>&1 &
 PIDS+=($!); disown
 
-# Run the px4 binary directly in daemon mode (-d: no pxh shell), as `make px4_sitl gz_x500` would.
+# Run the px4 binary directly in daemon mode (-d: no pxh shell), as `make px4_sitl $MODEL` would.
 (
     cd "$PX4_BUILD/rootfs" || exit 1
-    export PX4_SIM_MODEL=gz_x500 GZ_IP=127.0.0.1 HEADLESS=1
+    export PX4_SIM_MODEL="$MODEL" GZ_IP=127.0.0.1 HEADLESS=1
     export PX4_PARAM_UXRCE_DDS_SYNCT=0   # sim time: see launch_sim.sh
-    export PX4_PARAM_MPC_THR_HOVER=0.72  # x500 airframe says 0.60; see launch_sim.sh
+    sim_model_env "$MODEL"   # per-model parameter overrides (hover thrust...)
     [ "$SPEED" != 1 ] && export PX4_SIM_SPEED_FACTOR="$SPEED"
     exec ../bin/px4 -d
 ) >"$LOG_DIR/px4.log" 2>&1 &
@@ -107,7 +117,7 @@ sleep 2
 "$PX4_BUILD/bin/px4-param" set NAV_DLL_ACT 0 >/dev/null 2>&1
 
 # Start the test driver first: it waits for arming, so it also measures the takeoff.
-python3 "$SCRIPTS/mpc_tracking_test.py" --hold "$HOLD" --tol "$TOL" --speed "$SPEED" \
+python3 "$SCRIPTS/mpc_tracking_test.py" --hold "$HOLD" --tol "$TOL" --speed "$SPEED" "${TEST_ARGS[@]}" \
     --csv "$LOG_DIR/trajectory.csv" >"$LOG_DIR/result.txt" 2>&1 &
 TEST_PID=$!
 

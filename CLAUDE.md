@@ -169,6 +169,38 @@ constraints, not maximum flight performance, so predictions must match reality.
 - Pitfall: a Bash command line containing `mpc_quadrotor` gets killed by the test's cleanup pkill
   (exit 144); put such commands in a script file or run them in a separate call.
 
+## Models: x500 and tricopter_base (added 2026-12-10)
+
+- `--model x500|tricopter_base` on launch_sim.sh, launch_mpc_demo.sh, test_mpc_headless.sh.
+  Per-model PX4 overrides in `scripts/sim_models.sh` (MPC_THR_HOVER: x500 0.72, tricopter 0.36).
+- tricopter_base: PX4-Autopilot-AAM airframe 22001, coaxial Y6 (6 rotors), ~8 kg, MC_YAWRATE_MAX
+  60, MPC_TILTMAX_AIR 20. Self-contained model (the other tricopter models need the `stewart`
+  package's stewart_platform). Flew the setpoint test unchanged: PASS, 1-6 cm, hover est ~0.355.
+- Switching models in SITL: SYS_AUTOSTART changes, so PX4 resets parameters for the new airframe.
+
+## Trajectory tracking: circle (added 2026-12-10)
+
+- Parameters (live, rqt_reconfigure): `trajectory` hover|circle, `circle_radius` (2 m),
+  `circle_speed` (1 m/s), `circle_clockwise`, `yaw_mode` fixed|tangent. Circle is about the RViz
+  marker, at its altitude; fixed yaw = marker yaw. `trajectories.py`: Hover, Circle.
+- User wants NO smoothing: starting, and changing speed/radius/centre, are immediate reference
+  changes (errors from that are the point). Only the phase is kept continuous while circling;
+  a start from hover begins at the point of the circle nearest the vehicle (a radius-size step).
+- Each step the trajectory is sampled at the N+1 shooting nodes; the MPC frame is at the
+  reference's current point and heading (for hover = the old setpoint-error frame). Stage
+  references include feedforward from the reference acceleration: f = a_ref + [0,0,g] - d gives
+  the attitude reference (body z along f, reference heading; `attitude_from_acceleration`,
+  vectorised) and the thrust term's reference |f| - (g - d_z); yaw-rate reference = heading rate.
+  (So in hover with a horizontal disturbance the attitude reference now leans into it.)
+- References are acados parameters: p = [T_hover, d (3), r (14)] per stage, cost y = y(x,u) - r,
+  yref = 0, all set with one `set_flat('p')` (51 cost_set calls cost ~0.5 ms). Solution read with
+  get_flat. Predicted and reference paths published at 10 Hz (~0.6 ms each to build).
+- RViz: `/px4_mpc/reference_path` (horizon, green), `/px4_mpc/trajectory` (whole circle, grey).
+- Loop budget: at 4x sim speed a 50 Hz step has 5 ms of wall time; mpc.log status line prints
+  `loop X ms`. After the above: ~3.3-3.6 ms, 48-50 Hz at 4x (was 26 Hz before optimising).
+- Tracking test has `--circle` (test_mpc_headless.sh --circle [--test-arg ...]); not needed by the
+  user for now. One early run (with a 3 s ramp, since removed): 6 cm RMS, altitude 1 cm.
+
 ## Yaw tracking (added 2026-12-10)
 
 - `/set_pose` uses the yaw of the requested orientation (roll/pitch ignored). ENU: 0 = east, 90 = north.

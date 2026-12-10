@@ -89,9 +89,15 @@ class MultirotorRateModel():
         #   T_hover  hover thrust (normalised)
         #   d        unmodelled constant acceleration [m/s^2] in the state's (world) frame:
         #            wind, drag, thrust error... estimated by the node (offset-free MPC)
+        #   r        the stage's cost reference (14 = ny; the terminal stage uses its first 10):
+        #            references are parameters so that all of them are set in one call
+        #            (set_flat('p')) each step, instead of one cost_set per stage
         T_hover = cs.MX.sym('T_hover')
         d = cs.MX.sym('d', 3)
-        p_param = cs.vertcat(T_hover, d)
+        r = cs.MX.sym('r', 14)
+        p_param = cs.vertcat(T_hover, d, r)
+        self.ref_param = r
+        self.np = 4 + 14
 
         # xdot
         p_dot      = cs.MX.sym('p_dot', 3)

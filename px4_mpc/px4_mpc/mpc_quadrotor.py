@@ -35,9 +35,12 @@
 from px4_mpc.models.multirotor_rate_model import MultirotorRateModel
 from px4_mpc.controllers.multirotor_rate_mpc import MultirotorRateMPC
 from px4_mpc.px4_params import read_px4_params
+from px4_mpc.trajectories import Hover, Circle, attitude_from_acceleration
 
 __author__ = "Jaeyoung Lim"
 __contact__ = "jalim@ethz.ch"
+
+import time
 
 import rclpy
 import numpy as np
@@ -149,6 +152,10 @@ class QuadrotorMPC(Node):
         self.predicted_path_pub = self.create_publisher(Path, '/px4_mpc/predicted_path', 10)
         self.reference_pub = self.create_publisher(Marker, "/px4_mpc/reference", 10
         )
+        # The reference over the MPC horizon, and the whole trajectory (one lap of a circle).
+        self.reference_path_pub = self.create_publisher(Path, '/px4_mpc/reference_path', 10)
+        self.trajectory_pub = self.create_publisher(Path, '/px4_mpc/trajectory', 10)
+        self.loop_count = 0
 
         timer_period = 0.02  # seconds
         self.timer = self.create_timer(timer_period, self.cmdloop_callback)
@@ -168,8 +175,10 @@ class QuadrotorMPC(Node):
         self.last_thrust = None    # normalised thrust of the last command sent (model's view)
         self.last_update_time = None
         self.last_status_log = 0.0
+        self.loop_times = []
         self.setpoint_position = np.array([0.0, 0.0, 3.0])
         self.setpoint_yaw = 0.0  # rad, ENU (0 = facing east, counter-clockwise positive)
+        self.trajectory = None     # set by update_trajectory (from apply_tunables)
 
         # Tunables (reads PX4's limits over MAVLink first), then the controller.
         self.declare_tunables()
@@ -218,6 +227,8 @@ class QuadrotorMPC(Node):
                                           'disturbance estimate low-pass [s]; 0 disables (d reset to 0)'),
             'disturbance_max': (3.0, 0.0, 9.81, 'clamp on each disturbance component [m/s^2]'),
             'thrust_scale': (1.0, 0.5, 1.5, 'TESTING ONLY: scales the thrust actually sent (hidden mismatch)'),
+            'circle_radius': (2.0, 0.2, 20.0, 'circle trajectory radius [m], about the marker'),
+            'circle_speed': (1.0, 0.0, 5.0, 'circle trajectory speed [m/s]'),
         }
         weight_ranges = {  # (min, max); defaults from MultirotorRateMPC.DEFAULT_WEIGHTS
             'pos': (0.0, 100.0), 'vel': (0.0, 100.0), 'tilt': (0.0, 10.0), 'yaw': (0.0, 3200.0),
@@ -231,15 +242,20 @@ class QuadrotorMPC(Node):
             descriptor = ParameterDescriptor(description=desc, floating_point_range=[
                 FloatingPointRange(from_value=float(lo), to_value=float(hi), step=0.0)])
             self.declare_parameter(name, float(np.clip(default, lo, hi)), descriptor)
-        self.declare_parameter('use_hover_thrust_estimate', True, ParameterDescriptor(
-            description='take the hover thrust from PX4\'s online estimator'))
+        others = {
+            'use_hover_thrust_estimate': (True, 'take the hover thrust from PX4\'s online estimator'),
+            'trajectory': ('hover', 'hover: hold the marker; circle: horizontal circle about the marker'),
+            'yaw_mode': ('fixed', 'fixed: the marker\'s yaw; tangent: face the direction of travel'),
+            'circle_clockwise': (False, 'circle direction, seen from above'),
+        }
+        for name, (default, desc) in others.items():
+            self.declare_parameter(name, default, ParameterDescriptor(description=desc))
 
-        self.tunables = {name: self.get_parameter(name).value
-                         for name in list(floats) + ['use_hover_thrust_estimate']}
+        self.tunables = {name: self.get_parameter(name).value for name in list(floats) + list(others)}
         self.hover_thrust = float(self.tunables['hover_thrust'])
         self.hover_thrust_estimate = None  # latest valid PX4 estimate
         self.add_on_set_parameters_callback(self.on_set_parameters)
-        self.get_logger().info('tunables: ' + ', '.join(f'{k}={v:g}' for k, v in self.tunables.items()))
+        self.get_logger().info('tunables: ' + ', '.join(f'{k}={v:g}' if isinstance(v, float) else f'{k}={v}' for k, v in self.tunables.items()))
 
     def on_set_parameters(self, params):
         new = dict(self.tunables)
@@ -250,6 +266,10 @@ class QuadrotorMPC(Node):
                 new[p.name] = p.value
         if new['thrust_min'] >= new['thrust_max'] - 0.05:
             return SetParametersResult(successful=False, reason='thrust_min must be < thrust_max - 0.05')
+        if new['trajectory'] not in ('hover', 'circle'):
+            return SetParametersResult(successful=False, reason="trajectory: 'hover' or 'circle'")
+        if new['yaw_mode'] not in ('fixed', 'tangent'):
+            return SetParametersResult(successful=False, reason="yaw_mode: 'fixed' or 'tangent'")
         self.tunables = new
         self.apply_tunables()
         return SetParametersResult(successful=True)
@@ -268,6 +288,31 @@ class QuadrotorMPC(Node):
             self.hover_thrust = float(t['hover_thrust'])
         if self.disturbance_tau <= 0.0:
             self.disturbance[:] = 0.0
+        self.update_trajectory()
+
+    def update_trajectory(self):
+        """(Re)build the reference trajectory from the tunables and the marker.
+
+        Called on any parameter change and on /set_pose. Changes apply immediately (no
+        smoothing); a running circle continues from its current phase.
+        """
+        t = self.tunables
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if t['trajectory'] == 'circle':
+            radius = float(t['circle_radius'])
+            omega = float(t['circle_speed']) / radius * (-1.0 if t['circle_clockwise'] else 1.0)
+            if isinstance(self.trajectory, Circle):
+                # Keep going from the current point of the circle (new speed/radius/centre apply
+                # immediately).
+                theta0 = float(self.trajectory.phase(np.array([now]))[0])
+            else:
+                # Start at the point of the circle nearest the vehicle.
+                rel = self.vehicle_local_position[:2] - self.setpoint_position[:2]
+                theta0 = float(np.arctan2(rel[1], rel[0])) if np.linalg.norm(rel) > 0.05 else 0.0
+            self.trajectory = Circle(self.setpoint_position, radius, omega, theta0, now,
+                                     t['yaw_mode'], self.setpoint_yaw)
+        else:
+            self.trajectory = Hover(self.setpoint_position, self.setpoint_yaw)
 
     def vehicle_attitude_callback(self, msg):
         # PX4 attitude (world NED, body FRD) -> world ENU, body FLU, as (qw, qx, qy, qz).
@@ -336,7 +381,7 @@ class QuadrotorMPC(Node):
         msg = Marker()
         msg.action = Marker.ADD
         msg.header.frame_id = "map"
-        # msg.header.stamp = Clock().now().nanoseconds / 1000
+        msg.header.stamp = self.get_clock().now().to_msg()  # sim time (the test reads it)
         msg.ns = "arrow"
         msg.id = 1
         msg.type = Marker.ARROW
@@ -357,7 +402,38 @@ class QuadrotorMPC(Node):
 
         pub.publish(msg)
 
+    def publish_paths(self, ref):
+        """Reference over the horizon (10 Hz) and the whole trajectory (every 0.5 s).
+
+        Building Path messages costs ~0.6 ms each, which matters at 4x sim speed.
+        """
+        self.loop_count += 1
+        stamp = self.get_clock().now().to_msg()
+        if self.loop_count % 5 == 0:
+            msg = Path()
+            msg.header.frame_id = 'map'
+            msg.header.stamp = stamp
+            msg.poses = [vector2PoseMsg('map', p, np.array([1.0, 0.0, 0.0, 0.0])) for p in ref['p']]
+            self.reference_path_pub.publish(msg)
+
+        if self.loop_count % 25 == 0:
+            traj = Path()
+            traj.header.frame_id = 'map'
+            traj.header.stamp = stamp
+            if isinstance(self.trajectory, Circle):
+                th = np.linspace(0.0, 2.0 * np.pi, 73)
+                pts = self.trajectory.center + self.trajectory.radius * np.stack(
+                    [np.cos(th), np.sin(th), np.zeros_like(th)], axis=1)
+                traj.poses = [vector2PoseMsg('map', p, np.array([1.0, 0.0, 0.0, 0.0])) for p in pts]
+            self.trajectory_pub.publish(traj)
+
     def cmdloop_callback(self):
+        t_wall = time.perf_counter()
+        self.control_step()
+        # Wall time per control step, for the status log: at sim speed S the budget is 20/S ms.
+        self.loop_times.append(time.perf_counter() - t_wall)
+
+    def control_step(self):
         # Publish offboard control modes
         offboard_msg = OffboardControlMode()
         offboard_msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
@@ -368,15 +444,21 @@ class QuadrotorMPC(Node):
         offboard_msg.body_rate = True
         self.publisher_offboard_mode.publish(offboard_msg)
 
-        # Yaw tracking: the MPC's cost drives the attitude to identity (level, yaw 0) and the
-        # position error to zero. Express the state in a frame rotated by the setpoint yaw, so
-        # "yaw 0" in that frame is the setpoint heading. Rotating the world frame about z leaves
-        # gravity, and so the dynamics, unchanged, and the MPC's outputs (thrust and body rates)
-        # are in the body frame, so they need no rotating back.
-        R_ref = yaw_rotation(self.setpoint_yaw)  # setpoint frame -> world (ENU)
-        error_position = R_ref.T @ (self.vehicle_local_position - self.setpoint_position)
+        # Reference over the horizon, from the trajectory, at the MPC's shooting nodes.
+        now = self.get_clock().now().nanoseconds * 1e-9
+        N, dt = self.mpc.N, self.mpc.Tf / self.mpc.N
+        ref = self.trajectory.sample(now + dt * np.arange(N + 1))
+
+        # The MPC works in a frame at the reference's *current* point, rotated by its current yaw:
+        # position error relative to ref p[0], velocity and attitude relative to heading yaw[0].
+        # Rotating the world frame about z leaves gravity, and so the dynamics, unchanged, and the
+        # MPC's outputs (thrust and body rates) are in the body frame, so they need no rotating
+        # back. (For a fixed setpoint this is exactly the original setpoint-error formulation.)
+        origin, yaw0 = ref['p'][0], ref['yaw'][0]
+        R_ref = yaw_rotation(yaw0)  # MPC frame -> world (ENU)
+        error_position = R_ref.T @ (self.vehicle_local_position - origin)
         velocity = R_ref.T @ self.vehicle_local_velocity
-        half = self.setpoint_yaw / 2.0
+        half = yaw0 / 2.0
         q_ref_inv = np.array([np.cos(half), 0.0, 0.0, -np.sin(half)])
         attitude = quaternion_multiply(q_ref_inv, self.vehicle_attitude)
         if attitude[0] < 0.0:
@@ -384,21 +466,44 @@ class QuadrotorMPC(Node):
 
         x0 = np.concatenate([error_position, velocity, attitude]).reshape(10, 1)
 
-        # Model parameters: hover thrust, and the disturbance rotated into the setpoint frame.
+        # Model parameters: hover thrust, and the disturbance rotated into the MPC frame.
         self.update_disturbance()
-        self.mpc.set_params(self.hover_thrust, R_ref.T @ self.disturbance)
+        d_frame = R_ref.T @ self.disturbance
+
+        # Stage references. Feedforward from the reference acceleration: the vehicle must produce
+        # thrust acceleration f = a_ref + [0, 0, g] - d, which sets the reference attitude (body z
+        # along f, at the reference heading) and the thrust term's reference (|f| minus the
+        # equilibrium g - d_z the cost measures from). Body-rate reference: the yaw rate only.
+        g = self.model.g
+        p_rel = (ref['p'] - origin) @ R_ref           # rows: R_ref.T @ (p - origin)
+        v_rel = ref['v'] @ R_ref
+        f = ref['a'] @ R_ref + np.array([0.0, 0.0, g]) - d_frame
+        q_ref = attitude_from_acceleration(f, ref['yaw'] - yaw0)
+        if q_ref[0, 0] < 0.0:
+            q_ref = -q_ref
+        thrust_excess = np.linalg.norm(f, axis=1) - (g - d_frame[2])
+        yref = np.zeros((N, 14))
+        yref[:, 0:3] = p_rel[:N]
+        yref[:, 3:6] = v_rel[:N]
+        yref[:, 6:10] = q_ref[:N]
+        yref[:, 10] = thrust_excess[:N]
+        yref[:, 13] = ref['yaw_rate'][:N]
+        yref_e = np.concatenate([p_rel[N], v_rel[N], q_ref[N]])
+        self.mpc.set_stage_params(self.hover_thrust, d_frame, yref, yref_e)
 
         u_pred, x_pred = self.mpc.solve(x0)
 
-        predicted_path_msg = Path()
-        for predicted_state in x_pred:
-            # Predicted positions are in the setpoint frame: rotate back to the world frame.
-            position = R_ref @ predicted_state[0:3] + self.setpoint_position
-            predicted_pose_msg = vector2PoseMsg('map', position, np.array([1.0, 0.0, 0.0, 0.0]))
-            predicted_path_msg.header = predicted_pose_msg.header
-            predicted_path_msg.poses.append(predicted_pose_msg)
-        self.predicted_path_pub.publish(predicted_path_msg)
-        self.publish_reference(self.reference_pub, self.setpoint_position, self.setpoint_yaw)
+        if self.loop_count % 5 == 0:  # 10 Hz: building the Path costs ~0.6 ms
+            predicted_path_msg = Path()
+            for predicted_state in x_pred:
+                # Predicted positions are in the MPC frame: rotate back to the world frame.
+                position = R_ref @ predicted_state[0:3] + origin
+                predicted_pose_msg = vector2PoseMsg('map', position, np.array([1.0, 0.0, 0.0, 0.0]))
+                predicted_path_msg.header = predicted_pose_msg.header
+                predicted_path_msg.poses.append(predicted_pose_msg)
+            self.predicted_path_pub.publish(predicted_path_msg)
+        self.publish_reference(self.reference_pub, origin, yaw0)
+        self.publish_paths(ref)
 
         thrust_rates = u_pred[0, :]
         # The model's thrust is already PX4's normalised thrust; body z is up (FLU) in the model
@@ -409,9 +514,12 @@ class QuadrotorMPC(Node):
         if now - self.last_status_log >= 2.0:
             self.last_status_log = now
             d = self.disturbance
+            lt = np.array(self.loop_times) * 1e3 if self.loop_times else np.zeros(1)
+            self.loop_times = []
             self.get_logger().info(
                 f'T_hover {self.hover_thrust:.3f}  T {thrust_rates[0]:.3f}  '
-                f'd_ENU [{d[0]:+.3f} {d[1]:+.3f} {d[2]:+.3f}] m/s^2')
+                f'd_ENU [{d[0]:+.3f} {d[1]:+.3f} {d[2]:+.3f}] m/s^2  '
+                f'loop {lt.mean():.2f} ms (max {lt.max():.1f}, n {len(lt)})')
 
         if self.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
             self.last_thrust = float(thrust_rates[0])
@@ -436,6 +544,7 @@ class QuadrotorMPC(Node):
             self.setpoint_yaw = 0.0
         else:
             self.setpoint_yaw = float(yaw_from_quaternion(o.w, o.x, o.y, o.z))
+        self.update_trajectory()
 
         return response
 

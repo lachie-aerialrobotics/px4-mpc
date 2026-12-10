@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Launch PX4 SITL with the Gazebo (gz) x500 model, plus QGroundControl on Windows.
+# Launch PX4 SITL with a Gazebo (gz) model (default x500), plus QGroundControl on Windows.
 # Lives in px4-mpc/scripts/ (backed up in git); ~/px4_ws/launch_sim.sh is a symlink to it.
-# Usage: ~/px4_ws/launch_sim.sh [--headless] [--speed N] [model]   (default model: gz_x500)
+# Usage: ~/px4_ws/launch_sim.sh [--headless] [--speed N] [--model M] [model]
+#   model: x500 (default) or tricopter_base (gz_ prefix optional); see sim_models.sh
 #   --headless  run Gazebo without its GUI window (e.g. when RViz shows the vehicle);
 #               less load on the GPU and on WSLg's display connection.
 #   --speed N   run the simulation N times faster than real time (PX4_SIM_SPEED_FACTOR).
@@ -14,9 +15,14 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --headless) export HEADLESS=1; shift ;;   # read by PX4's px4-rc.gzsim: skips `gz sim -g`
         --speed) [ "$2" != 1 ] && export PX4_SIM_SPEED_FACTOR="$2"; shift 2 ;;
+        --model) MODEL_ARG="$2"; shift 2 ;;
         *) break ;;
     esac
 done
+
+SCRIPTS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+source "$SCRIPTS/sim_models.sh"
+MODEL="$(sim_model_name "${MODEL_ARG:-${1:-x500}}")"
 
 source /opt/ros/humble/setup.bash
 
@@ -27,10 +33,8 @@ QGC_EXE='C:\Program Files\QGroundControl\QGroundControl.exe'
 # Sim time: PX4 reads ROS message timestamps as its own (Gazebo) clock instead of syncing them to
 # the agent's wall clock. Matches the ROS side running with use_sim_time (gz_clock_bridge -> /clock).
 export PX4_PARAM_UXRCE_DDS_SYNCT=0
-# The gz x500 airframe sets MPC_THR_HOVER 0.60, but it really hovers at ~0.72 (PX4's hover
-# thrust estimate). The MPC uses MPC_THR_HOVER until that estimate is valid (and PX4's own
-# estimator starts from it), so a wrong value shows up as a takeoff overshoot.
-export PX4_PARAM_MPC_THR_HOVER=0.72
+# Per-model parameter overrides (e.g. the real hover thrust): sim_models.sh
+sim_model_env "$MODEL"
 
 # Render Gazebo on the NVIDIA GPU instead of the integrated one (WSLg / d3d12).
 export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA
@@ -74,7 +78,7 @@ STARTED_FLAG=$(mktemp -u /tmp/px4_sim_started.XXXXXX)
 ) &
 
 cd "$PX4_DIR" || exit 1
-make px4_sitl "${1:-gz_x500}"
+make px4_sitl "$MODEL"
 status=$?
 stop_gazebo
 

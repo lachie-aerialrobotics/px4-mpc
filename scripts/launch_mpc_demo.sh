@@ -5,7 +5,8 @@
 #   MPC         MPC node + RViz (run_mpc.sh)
 # Stop everything with stop_mpc_demo.sh.
 #
-# Usage (from WSL): ~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh [--fly] [--gui] [--speed N]
+# Usage (from WSL): ~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh [--fly] [--gui] [--speed N] [--model M]
+#   --model M  x500 (default) or tricopter_base; see sim_models.sh
 #   --fly  arm and switch to Offboard automatically once everything is ready, so the MPC takes
 #          off by itself (to ENU (0, 0, 3)). Progress is logged to ~/px4_ws/auto_fly.log.
 #   --gui  also show the Gazebo window (by default Gazebo is headless and RViz shows the vehicle).
@@ -13,12 +14,13 @@
 # Without --fly: arm + switch to Offboard yourself (QGC, or `commander mode offboard` then
 # `commander arm` at pxh>). The MPC only sends commands while PX4 is in Offboard mode.
 
-FLY=0; GUI=0; SPEED=1
+FLY=0; GUI=0; SPEED=1; MODEL=x500
 while [ $# -gt 0 ]; do
     case "$1" in
         --fly) FLY=1; shift ;;
         --gui) GUI=1; shift ;;
         --speed) SPEED="$2"; shift 2 ;;
+        --model) MODEL="$2"; shift 2 ;;
         *) echo "unknown option: $1"; exit 2 ;;
     esac
 done
@@ -30,7 +32,7 @@ DISTRO="${WSL_DISTRO_NAME:-Ubuntu-22.04}"
 # its Remote Desktop connection stop responding.
 SIM_ARGS=(--headless)
 [ $GUI = 1 ] && SIM_ARGS=()
-SIM_ARGS+=(--speed "$SPEED")
+SIM_ARGS+=(--speed "$SPEED" --model "$MODEL")
 
 # Windows Terminal treats a standalone ";" argument as "next tab". Passed as its own
 # argument it reaches wt.exe intact; never embed ";" inside a tab's command.

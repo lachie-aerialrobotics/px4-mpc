@@ -70,8 +70,11 @@ class MultirotorRateMPC():
 
         self.weights = dict(self.DEFAULT_WEIGHTS)
 
-        # Runtime parameters [T_hover, d_x, d_y, d_z]; see MultirotorRateModel.
-        self.params = np.array([model.hover_thrust, 0.0, 0.0, 0.0])
+        # Runtime parameters, per stage: [T_hover, d_x, d_y, d_z, r (14)]; see MultirotorRateModel.
+        # Default reference: hold the origin, level, at heading 0.
+        self.params = np.zeros(4 + 14)
+        self.params[0] = model.hover_thrust
+        self.params[4 + 6] = 1.0  # qw
 
         self.ocp_solver = self.setup(self.x0, self.N , self.Tf)
 
@@ -118,10 +121,12 @@ class MultirotorRateMPC():
 
         # y = [x, thrust acceleration above hover (m/s^2), body rates]. The thrust term has
         # reference 0, i.e. it pulls thrust towards hover, not towards zero thrust as before.
-        ocp.model.cost_y_expr = cs.vertcat(model.x, self.model.thrust_excess_expr, model.u[1:])
-        ocp.model.cost_y_expr_e = model.x
-        ocp.cost.yref  = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        ocp.cost.yref_e = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        # The reference is the parameter r (see the model), so y is the error and yref is 0.
+        r = self.model.ref_param
+        ocp.model.cost_y_expr = cs.vertcat(model.x, self.model.thrust_excess_expr, model.u[1:]) - r
+        ocp.model.cost_y_expr_e = model.x - r[0:10]
+        ocp.cost.yref = np.zeros(14)
+        ocp.cost.yref_e = np.zeros(10)
 
         # set constraints (input bounds; changeable at runtime with set_input_bounds())
         wmax_yaw = self.model.max_yaw_rate
@@ -174,12 +179,16 @@ class MultirotorRateMPC():
             self.ocp_solver.constraints_set(i, 'lbu', lbu)
             self.ocp_solver.constraints_set(i, 'ubu', ubu)
 
-    def set_params(self, hover_thrust, disturbance):
-        """Set the runtime parameters on every shooting node."""
-        params = np.array([hover_thrust, disturbance[0], disturbance[1], disturbance[2]])
-        self.params = params
-        for i in range(self.N + 1):
-            self.ocp_solver.set(i, "p", params)
+    def set_stage_params(self, hover_thrust, disturbance, yref, yref_e):
+        """Set every stage's parameters in one call: hover thrust, disturbance (MPC frame) and the
+        cost reference, yref (N, 14) = [x, thrust excess, body rates] and yref_e (10,)."""
+        N = self.N
+        P = np.zeros((N + 1, 18))
+        P[:, 0] = hover_thrust
+        P[:, 1:4] = disturbance
+        P[:N, 4:] = yref
+        P[N, 4:14] = yref_e
+        self.ocp_solver.set_flat('p', P.ravel())
 
     def solve(self, x0, verbose=False):
 
@@ -201,13 +210,8 @@ class MultirotorRateMPC():
         nx = self.nx
         nu = self.nu
 
-        simX = np.ndarray((N+1, nx))
-        simU = np.ndarray((N, nu))
-
-        # get solution
-        for i in range(N):
-            simX[i,:] = self.ocp_solver.get(i, "x")
-            simU[i,:] = self.ocp_solver.get(i, "u")
-        simX[N,:] = self.ocp_solver.get(N, "x")
+        # get solution (one call per field, not one per stage: this runs at 50 Hz)
+        simX = self.ocp_solver.get_flat("x").reshape(N + 1, nx)
+        simU = self.ocp_solver.get_flat("u").reshape(N, nu)
 
         return simU, simX
