@@ -108,6 +108,16 @@ def vector2PoseMsg(frame_id, position, attitude):
     return pose_msg
 
 class QuadrotorMPC(Node):
+    # Extension points (see mpc_ground_target.py): model/controller classes, trajectory modes,
+    # weight slider ranges, and the hooks extra_tunables / set_mpc_params / publish_extras.
+    MODEL_CLASS = MultirotorRateModel
+    MPC_CLASS = MultirotorRateMPC
+    TRAJECTORIES = ('hover', 'circle', 'joystick')
+    WEIGHT_RANGES = {  # (min, max); defaults from MPC_CLASS.DEFAULT_WEIGHTS
+        'pos': (0.0, 100.0), 'vel': (0.0, 100.0), 'tilt': (0.0, 10.0), 'yaw': (0.0, 3200.0),
+        'thrust': (0.1, 100.0), 'rate': (1.0, 5000.0), 'yaw_rate': (0.1, 200.0),
+        'pos_terminal': (0.0, 3000.0), 'vel_terminal': (0.0, 1000.0),
+    }
 
     def __init__(self):
         super().__init__('minimal_publisher')
@@ -174,7 +184,7 @@ class QuadrotorMPC(Node):
         self.nav_state = VehicleStatus.NAVIGATION_STATE_MAX
 
         # Create Quadrotor and controller objects
-        self.model = MultirotorRateModel()
+        self.model = self.MODEL_CLASS()
 
         self.vehicle_attitude = np.array([1.0, 0.0, 0.0, 0.0])
         self.vehicle_local_position = np.array([0.0, 0.0, 0.0])
@@ -194,7 +204,7 @@ class QuadrotorMPC(Node):
 
         # Tunables (reads PX4's limits over MAVLink first), then the controller.
         self.declare_tunables()
-        self.mpc = MultirotorRateMPC(self.model)
+        self.mpc = self.MPC_CLASS(self.model)
         self.apply_tunables()
 
     # PX4 parameters that bound the MPC's tunables, and the values used if PX4 doesn't answer
@@ -256,14 +266,11 @@ class QuadrotorMPC(Node):
                                'joystick: max distance of the setpoint from the vehicle [m]'),
             'joystick_min_altitude': (0.5, 0.0, 20.0, 'joystick: setpoint altitude floor [m]'),
         }
-        weight_ranges = {  # (min, max); defaults from MultirotorRateMPC.DEFAULT_WEIGHTS
-            'pos': (0.0, 100.0), 'vel': (0.0, 100.0), 'tilt': (0.0, 10.0), 'yaw': (0.0, 3200.0),
-            'thrust': (0.1, 100.0), 'rate': (1.0, 5000.0), 'yaw_rate': (0.1, 200.0),
-            'pos_terminal': (0.0, 3000.0), 'vel_terminal': (0.0, 1000.0),
-        }
-        for k, (lo, hi) in weight_ranges.items():
-            floats['weight_' + k] = (MultirotorRateMPC.DEFAULT_WEIGHTS[k], lo, hi, f'cost weight: {k}')
+        for k, (lo, hi) in self.WEIGHT_RANGES.items():
+            floats['weight_' + k] = (self.MPC_CLASS.DEFAULT_WEIGHTS[k], lo, hi, f'cost weight: {k}')
 
+        extra_floats, extra_others = self.extra_tunables()
+        floats.update(extra_floats)
         for name, (default, lo, hi, desc) in floats.items():
             descriptor = ParameterDescriptor(description=desc, floating_point_range=[
                 FloatingPointRange(from_value=float(lo), to_value=float(hi), step=0.0)])
@@ -275,6 +282,7 @@ class QuadrotorMPC(Node):
             'yaw_mode': ('fixed', 'fixed: the marker\'s yaw; tangent: face the direction of travel'),
             'circle_clockwise': (False, 'circle direction, seen from above'),
         }
+        others.update(extra_others)
         for name, (default, desc) in others.items():
             self.declare_parameter(name, default, ParameterDescriptor(description=desc))
 
@@ -293,8 +301,9 @@ class QuadrotorMPC(Node):
                 new[p.name] = p.value
         if new['thrust_min'] >= new['thrust_max'] - 0.05:
             return SetParametersResult(successful=False, reason='thrust_min must be < thrust_max - 0.05')
-        if new['trajectory'] not in ('hover', 'circle', 'joystick'):
-            return SetParametersResult(successful=False, reason="trajectory: 'hover', 'circle' or 'joystick'")
+        if new['trajectory'] not in self.TRAJECTORIES:
+            return SetParametersResult(successful=False,
+                                       reason='trajectory: one of ' + ', '.join(self.TRAJECTORIES))
         if new['yaw_mode'] not in ('fixed', 'tangent'):
             return SetParametersResult(successful=False, reason="yaw_mode: 'fixed' or 'tangent'")
         self.tunables = new
@@ -326,7 +335,7 @@ class QuadrotorMPC(Node):
         t = self.tunables
         now = self.get_clock().now().nanoseconds * 1e-9
         if t['trajectory'] == 'joystick':
-            if isinstance(self.trajectory, StickCarrot):
+            if type(self.trajectory) is StickCarrot:  # (not a subclass: another mode)
                 if from_set_pose:  # dragging the marker moves the carrot there
                     self.trajectory.position = self.setpoint_position.copy()
                     self.trajectory.yaw = self.setpoint_yaw
@@ -562,9 +571,10 @@ class QuadrotorMPC(Node):
         yref[:, 10] = thrust_excess[:N]
         yref[:, 13] = ref['yaw_rate'][:N]
         yref_e = np.concatenate([p_rel[N], v_rel[N], q_ref[N]])
-        self.mpc.set_stage_params(self.hover_thrust, d_frame, yref, yref_e)
+        self.set_mpc_params(ref, origin, R_ref, d_frame, yref, yref_e)
 
         u_pred, x_pred = self.mpc.solve(x0)
+        self.publish_extras(x_pred, origin, R_ref)
 
         if self.loop_count % 5 == 0:  # 10 Hz: building the Path costs ~0.6 ms
             predicted_path_msg = Path()
@@ -606,6 +616,20 @@ class QuadrotorMPC(Node):
             setpoint_msg.thrust_body[1] = 0.0
             setpoint_msg.thrust_body[2] = float(thrust_command)
             self.publisher_rates_setpoint.publish(setpoint_msg)
+
+    # --- Hooks for subclasses ------------------------------------------------------------------
+    def extra_tunables(self):
+        """(floats, others) to declare besides the base tunables; same formats as in
+        declare_tunables. Called before the controller exists."""
+        return {}, {}
+
+    def set_mpc_params(self, ref, origin, R_ref, d_frame, yref, yref_e):
+        """Set the solver's stage parameters (ref: the sampled trajectory; origin, R_ref: the MPC
+        frame in the world)."""
+        self.mpc.set_stage_params(self.hover_thrust, d_frame, yref, yref_e)
+
+    def publish_extras(self, x_pred, origin, R_ref):
+        """Extra visualisation after each solve (x_pred in the MPC frame)."""
 
     def add_set_pos_callback(self, request, response):
         self.setpoint_position[0] = request.pose.position.x

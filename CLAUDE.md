@@ -339,3 +339,44 @@ Build:
 ```bash
 cd ~/px4_ws && colcon build --symlink-install && source install/setup.bash
 ```
+
+## Ground-target constraint (mpc_ground_target)
+The base MPC is tagged `base-mpc`. Constraint experiments extend it through hooks rather than
+editing it: `MultirotorRateMPC` (`init_params`, `cost_expressions`, `cost_weights`,
+`configure_ocp`, `apply_weights`, `set_stage_params(..., extra)`) and `QuadrotorMPC`
+(`MODEL_CLASS`, `MPC_CLASS`, `TRAJECTORIES`, `WEIGHT_RANGES`, `extra_tunables`,
+`set_mpc_params`, `publish_extras`). With no subclass the base behaves as before.
+
+- `models/multirotor_pointing_model.py`: a body-fixed line, forward and `line_angle_deg`
+  (default 70) below body x, hits the ground at p_g. Five extra parameters per stage: the circle
+  centre (MPC frame), its radius, the ground z (MPC frame) and the angle.
+- `controllers/multirotor_pointing_mpc.py`:
+  - Cost: |p_g - c|, with weights `pointing` / `pointing_terminal`. The horizontal position
+    weights are zero while the target is active.
+  - Soft constraint: |p_g - c|^2 / r^2 - 1 <= 0 at stages 1..N, with slack cost
+    `circle_slack`. The QP needs h normalised like this: with |e|^2 - r^2 and lh = -1e9 it hit
+    50 QP iterations, 27 ms per solve. Normalised it takes 6 iterations, about 4 ms.
+  - Generated code goes in `c_generated_code_pointing`.
+- `trajectories.GroundTarget(StickCarrot)`:
+  - The carrot is the circle: x, y are its centre, z the vehicle height, yaw its heading.
+  - `sample()` returns the level vehicle reference L = z / tan(angle) behind the centre, with
+    v and a differentiated through L and the yaw, plus 'target'.
+- `mpc_ground_target.py`:
+  - Mode `trajectory:=ground_target`. In the other modes the controller is the base MPC.
+  - RViz MarkerArray `/px4_mpc/ground_target`: the line, the hit point (green inside / red
+    outside), the circle and heading arrow, and the predicted hit points.
+  - Logs hit-point statistics every 2 s.
+- Launch: `controller:=mpc_ground_target trajectory:=ground_target`, or
+  `launch_mpc_demo.sh --ground-target`.
+- Headless test: `--joystick --mpc-arg controller:=mpc_ground_target --mpc-arg
+  trajectory:=ground_target --test-arg --node --test-arg mpc_ground_target`. Its position metrics
+  are for the vehicle, not the hit point; read the node's log instead.
+- Kill patterns use `[p]x4_mpc/mpc_ground_target` (the executable path): a bare
+  `mpc_ground_target` matches the test's own command line (`controller:=...`), and the test
+  kills itself.
+
+First run (tricopter, 2x, stick steps at 2 m/s and 3 m/s^2, radius 1 m):
+- Hit point at 0.1–0.6 of the radius on average.
+- Briefly outside, up to 1.2 r, about 7% of the time when the sticks first move. The soft
+  constraint gives way while the attitude lags.
+- Loop 3.5 ms.

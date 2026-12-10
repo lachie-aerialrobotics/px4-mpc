@@ -75,9 +75,10 @@ class MultirotorRateMPC():
 
         # Runtime parameters, per stage: [T_hover, d_x, d_y, d_z, r (14)]; see MultirotorRateModel.
         # Default reference: hold the origin, level, at heading 0.
-        self.params = np.zeros(4 + 14)
+        self.params = np.zeros(model.np)
         self.params[0] = model.hover_thrust
         self.params[4 + 6] = 1.0  # qw
+        self.init_params(self.params)
 
         self.ocp_solver = self.setup(self.x0, self.N , self.Tf)
 
@@ -105,9 +106,7 @@ class MultirotorRateMPC():
 
         # set cost: weights come from self.weights (see weight_matrices); they can also be changed
         # at runtime with set_weights(), without regenerating the solver.
-        Q_mat, R_mat, Q_e = self.weight_matrices(self.weights)
-
-        # TODO: How do you add terminal costs?
+        W, W_e = self.cost_weights()
 
         # the 'EXTERNAL' cost type can be used to define general cost terms
         # NOTE: This leads to additional (exact) hessian contributions when using GAUSS_NEWTON hessian.
@@ -118,18 +117,18 @@ class MultirotorRateMPC():
 
         ocp.cost.cost_type = 'NONLINEAR_LS'
         ocp.cost.cost_type_e = 'NONLINEAR_LS'
-        ocp.cost.W = scipy.linalg.block_diag(Q_mat, R_mat)
-        ocp.cost.W_e = scipy.linalg.block_diag(Q_e)
+        ocp.cost.W = W
+        ocp.cost.W_e = W_e
 
 
         # y = [x, thrust acceleration above hover (m/s^2), body rates]. The thrust term has
         # reference 0, i.e. it pulls thrust towards hover, not towards zero thrust as before.
         # The reference is the parameter r (see the model), so y is the error and yref is 0.
-        r = self.model.ref_param
-        ocp.model.cost_y_expr = cs.vertcat(model.x, self.model.thrust_excess_expr, model.u[1:]) - r
-        ocp.model.cost_y_expr_e = model.x - r[0:10]
-        ocp.cost.yref = np.zeros(14)
-        ocp.cost.yref_e = np.zeros(10)
+        y_expr, y_expr_e = self.cost_expressions(model)
+        ocp.model.cost_y_expr = y_expr
+        ocp.model.cost_y_expr_e = y_expr_e
+        ocp.cost.yref = np.zeros(y_expr.size1())
+        ocp.cost.yref_e = np.zeros(y_expr_e.size1())
 
         # set constraints (input bounds; changeable at runtime with set_input_bounds())
         wmax_yaw = self.model.max_yaw_rate
@@ -160,19 +159,45 @@ class MultirotorRateMPC():
         # set prediction horizon
         ocp.solver_options.tf = Tf
 
-        ocp_solver = AcadosOcpSolver(ocp, json_file = 'acados_ocp.json')
+        self.configure_ocp(ocp)
+
+        ocp_solver = AcadosOcpSolver(ocp, json_file = self.json_file)
         # (The upstream code also built an AcadosSimSolver here; it was never used.)
 
         return ocp_solver
 
+    # --- Extension hooks (a subclass adds cost terms / constraints / parameters through these;
+    # --- the defaults are exactly the base MPC) ---------------------------------------------
+    json_file = 'acados_ocp.json'
+
+    def init_params(self, params):
+        """Fill extra (subclass) entries of the default parameter vector."""
+
+    def cost_expressions(self, model):
+        """(y, y_e) residuals. Base: y = [x, thrust acceleration above equilibrium (m/s^2), body
+        rates] - r, y_e = x - r[0:10]; the reference r is a parameter, so yref is 0."""
+        r = self.model.ref_param
+        y = cs.vertcat(model.x, self.model.thrust_excess_expr, model.u[1:]) - r
+        return y, model.x - r[0:10]
+
+    def cost_weights(self):
+        """(W, W_e) for the residuals of cost_expressions, from self.weights."""
+        Q_mat, R_mat, Q_e = self.weight_matrices(self.weights)
+        return scipy.linalg.block_diag(Q_mat, R_mat), Q_e
+
+    def configure_ocp(self, ocp):
+        """Last changes to the OCP before the solver is generated (e.g. nonlinear constraints)."""
+
     def set_weights(self, weights):
         """Change cost weights at runtime (dict with any of DEFAULT_WEIGHTS' keys)."""
         self.weights.update(weights)
-        Q_mat, R_mat, Q_e = self.weight_matrices(self.weights)
-        W = scipy.linalg.block_diag(Q_mat, R_mat)
+        self.apply_weights()
+
+    def apply_weights(self):
+        W, W_e = self.cost_weights()
         for i in range(self.N):
             self.ocp_solver.cost_set(i, 'W', W)
-        self.ocp_solver.cost_set(self.N, 'W', Q_e)
+        self.ocp_solver.cost_set(self.N, 'W', W_e)
 
     def set_input_bounds(self, thrust_min, thrust_max, max_rate, max_yaw_rate):
         """Change input bounds at runtime (normalised thrust, rad/s)."""
@@ -182,14 +207,17 @@ class MultirotorRateMPC():
             self.ocp_solver.constraints_set(i, 'lbu', lbu)
             self.ocp_solver.constraints_set(i, 'ubu', ubu)
 
-    def set_stage_params(self, hover_thrust, disturbance, yref, yref_e):
+    def set_stage_params(self, hover_thrust, disturbance, yref, yref_e, extra=None):
         """Set every stage's parameters in one call: hover thrust, disturbance (MPC frame) and the
-        cost reference, yref (N, 14) = [x, thrust excess, body rates] and yref_e (10,)."""
+        cost reference, yref (N, 14) = [x, thrust excess, body rates] and yref_e (10,).
+        extra (N + 1, model.np - 18): a subclass's parameters, after these."""
         N = self.N
-        P = np.zeros((N + 1, 18))
+        P = np.zeros((N + 1, self.model.np))
+        if extra is not None:
+            P[:, 18:] = extra
         P[:, 0] = hover_thrust
         P[:, 1:4] = disturbance
-        P[:N, 4:] = yref
+        P[:N, 4:18] = yref
         P[N, 4:14] = yref_e
         self.ocp_solver.set_flat('p', P.ravel())
 

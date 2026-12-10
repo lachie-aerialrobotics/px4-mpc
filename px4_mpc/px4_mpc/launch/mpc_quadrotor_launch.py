@@ -58,7 +58,11 @@ def generate_launch_description():
                            passed to mpc_quadrotor (see its parameters). thrust_scale is for
                            model-mismatch tests only. All its tunables (rate limits, thrust
                            bounds, hover thrust, weights...) can also be changed live.
-      trajectory (default hover): initial MPC trajectory mode: hover | circle | joystick.
+      trajectory (default hover): initial MPC trajectory mode: hover | circle | joystick
+                           (| ground_target with controller:=mpc_ground_target).
+      controller (default mpc_quadrotor): the MPC node: mpc_quadrotor (the base MPC) or
+                           mpc_ground_target (base + body-line ground-target constraint; the node
+                           is then /px4_mpc/mpc_ground_target).
       reconfigure (default = rviz): open rqt_reconfigure, with sliders for every MPC tunable
                            (select /px4_mpc/mpc_quadrotor). Slider ranges come from PX4's
                            parameters, read by the MPC node at startup.
@@ -83,6 +87,7 @@ def generate_launch_description():
         DeclareLaunchArgument('disturbance_time_constant', default_value='1.0'),
         DeclareLaunchArgument('thrust_scale', default_value='1.0'),
         DeclareLaunchArgument('trajectory', default_value='hover'),
+        DeclareLaunchArgument('controller', default_value='mpc_quadrotor'),
         Node(
             package='px4_mpc',
             executable='gz_clock_bridge',
@@ -95,8 +100,8 @@ def generate_launch_description():
         Node(
             package='px4_mpc',
             namespace='px4_mpc',
-            executable='mpc_quadrotor',
-            name='mpc_quadrotor',
+            executable=LaunchConfiguration('controller'),
+            name=LaunchConfiguration('controller'),
             output='screen',
             emulate_tty=True,
             parameters=[sim_time, mpc_params],

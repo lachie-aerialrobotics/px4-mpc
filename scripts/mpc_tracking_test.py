@@ -59,7 +59,7 @@ def wrap_deg(a):
 
 
 class Tracker(Node):
-    def __init__(self):
+    def __init__(self, node_name="mpc_quadrotor"):
         super().__init__("mpc_tracking_test")
         qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
                          durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -76,7 +76,7 @@ class Tracker(Node):
         self.cmd_count = 0
         self.cmds = []
         self.client = self.create_client(SetPose, "/set_pose")
-        self.param_client = self.create_client(SetParameters, "/px4_mpc/mpc_quadrotor/set_parameters")
+        self.param_client = self.create_client(SetParameters, f"/px4_mpc/{node_name}/set_parameters")
         # The MPC's current reference point and heading (sim-time stamped).
         self.create_subscription(Marker, "/px4_mpc/reference", self.on_ref, 50)
         self.refs = []     # (t [s], x, y, z, yaw deg)
@@ -390,6 +390,8 @@ def main():
     ap.add_argument("--release-time", type=float, default=6.0, help="joystick: seconds after release")
     ap.add_argument("--joy-speed", type=float, default=2.0, help="joystick: MPC joystick_max_speed")
     ap.add_argument("--joy-climb", type=float, default=1.0, help="joystick: MPC joystick_max_climb")
+    ap.add_argument("--node", default="mpc_quadrotor",
+                    help="MPC node name (mpc_ground_target for the ground-target MPC)")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
                     help="set an MPC node parameter before flying (repeatable)")
     ap.add_argument("--radius", type=float, default=2.0, help="circle radius [m] (default 2)")
@@ -402,7 +404,7 @@ def main():
     args = ap.parse_args()
 
     rclpy.init()
-    node = Tracker()
+    node = Tracker(args.node)
     wall = lambda sim_s: 3.0 * sim_s / args.speed + 15.0  # generous wall-clock timeout
 
     if not node.client.wait_for_service(timeout_sec=30.0):

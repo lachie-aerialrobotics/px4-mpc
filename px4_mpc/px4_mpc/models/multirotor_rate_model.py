@@ -51,6 +51,7 @@ class MultirotorRateModel():
         # Yaw has its own limit: max_rate / 2 (the old bound) is 14 deg/s, i.e. >12 s for a 180 deg
         # turn. 1 rad/s = 57 deg/s, well inside PX4's own multicopter yaw-rate limits.
         self.max_yaw_rate = 1.0
+        self.np = 4 + 14  # runtime parameters per stage (see get_acados_model)
 
     def get_acados_model(self) -> AcadosModel:
         def skew_symmetric(v):

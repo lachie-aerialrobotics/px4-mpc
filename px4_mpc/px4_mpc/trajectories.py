@@ -234,3 +234,55 @@ def _deadband(x, db):
     if abs(x) <= db:
         return 0.0
     return math.copysign((abs(x) - db) / (1.0 - db), x)
+
+
+class GroundTarget(StickCarrot):
+    """Joystick-driven target circle on the ground (z = 0), for a body-fixed line that points
+    forward and `angle` below the body x axis (see MultirotorPointingModel).
+
+    The carrot (StickCarrot) is the circle: its x, y are the circle centre on the ground, its z is
+    the vehicle's height (left stick, as usual) and its yaw the circle's orientation, which is also
+    the vehicle's heading. Right stick moves the centre in that frame, yaw stick turns it (the
+    vehicle swings round the centre, since its line keeps hitting it).
+
+    sample() gives the matching *vehicle* reference: level, at the carrot's height, a distance
+    L = z / tan(angle) behind the centre along the heading, so that its line hits the centre, with
+    velocity and acceleration differentiated through L and the heading. The MPC then trades that
+    reference against the line's actual hit point (which moves with tilt) and the circle constraint.
+    """
+
+    def __init__(self, centre, height, yaw, t, angle):
+        super().__init__(np.array([centre[0], centre[1], height], dtype=float), yaw, t)
+        self.angle = float(angle)
+
+    @classmethod
+    def from_vehicle_reference(cls, position, yaw, t, angle):
+        """Circle centred where a level vehicle at `position`, heading `yaw`, points."""
+        L = max(position[2], 0.0) / math.tan(angle)
+        centre = position[:2] + L * np.array([math.cos(yaw), math.sin(yaw)])
+        return cls(centre, position[2], yaw, t, angle)
+
+    def update(self, t, sticks, cfg, vehicle_position, vehicle_velocity):
+        # The carrot is compared with (leash) and reset to (brake on release) where a level
+        # vehicle at the vehicle's position and the circle's heading would point.
+        L = max(vehicle_position[2], 0.0) / math.tan(self.angle)
+        pointed = np.array(vehicle_position, dtype=float)
+        pointed[:2] += L * np.array([math.cos(self.yaw), math.sin(self.yaw)])
+        super().update(t, sticks, cfg, pointed, vehicle_velocity)
+
+    def sample(self, t):
+        s = super().sample(t)
+        cot = 1.0 / math.tan(self.angle)
+        z, vz, az = s['p'][:, 2], s['v'][:, 2], s['a'][:, 2]
+        yaw, w = s['yaw'], s['yaw_rate']
+        u = np.stack([np.cos(yaw), np.sin(yaw), np.zeros_like(yaw)], axis=1)
+        u_perp = np.stack([-np.sin(yaw), np.cos(yaw), np.zeros_like(yaw)], axis=1)
+        L, Ld, Ldd = (z * cot)[:, None], (vz * cot)[:, None], (az * cot)[:, None]
+        w = w[:, None]
+        centre = s['p'].copy()
+        centre[:, 2] = 0.0
+        # vehicle = centre - L u;  d/dt u = w u_perp,  d/dt u_perp = -w u  (constant yaw rate)
+        p = s['p'] - L * u
+        v = s['v'] - Ld * u - L * w * u_perp
+        a = s['a'] - Ldd * u - 2.0 * Ld * w * u_perp + L * w ** 2 * u
+        return {'p': p, 'v': v, 'a': a, 'yaw': yaw, 'yaw_rate': s['yaw_rate'], 'target': centre}
