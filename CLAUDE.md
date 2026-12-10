@@ -249,9 +249,15 @@ User found joystick flying laggy with drift on all axes. Measured with
   velocity and brakes. `disturbance_freeze_rate` (0.1 rad/s): no d update while commanded
   roll/pitch rate exceeds it. Defaults now max_rate 1.5 (model.max_rate), weight_rate 50;
   setpoint-step test unchanged or slightly better; tricopter joystick test similar (0.08 m).
-- Remaining cross-axis on x500 FORWARD moves (~0.16 m north): the vehicle itself yaws ~6 deg
-  during hard pitch (PX4 mixer drops yaw authority first), the MPC then corrects; right moves
-  only 0.5 deg. Plant/PX4 side, not the MPC.
+- Remaining cross-axis on x500 FORWARD moves (~0.16-0.2 m north): heading swings ~+3 / -6 deg.
+  NOT motor saturation (checked in the PX4 ulog, rootfs/log/<date>/*.ulg, pyulog): motors
+  0.58-0.85 in full-stick moves (0.47-0.95 in full climb), control_allocator_status 0%
+  saturated, torque always achieved. What saturates is the MPC's own pitch-rate bound (1.5 rad/s
+  for ~0.15 s, pitch reaching ~-24 deg). PX4's yaw-rate loop lags the MPC's yaw-rate command by
+  ~0.3-0.4 s (vs ~0.1 s for pitch), so the MPC's yaw correction (it assumes instant rates)
+  overshoots. The initial ~+3 deg kick during the hard pitch-down is not explained by the
+  measured body yaw rate (~0) - unresolved. Options: slower yaw weights, PX4 MC_YAWRATE gains,
+  or a first-order rate model (structural).
 
 ## Yaw tracking (added 2026-12-10)
 
