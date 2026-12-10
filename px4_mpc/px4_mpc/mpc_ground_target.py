@@ -28,7 +28,8 @@ import math
 import numpy as np
 import rclpy
 from visualization_msgs.msg import Marker, MarkerArray
-from geometry_msgs.msg import Point
+from geometry_msgs.msg import Point, PoseStamped
+from nav_msgs.msg import Path
 
 from px4_mpc.mpc_quadrotor import (QuadrotorMPC, quaternion_multiply, quaternion_to_rotation)
 from px4_mpc.models.multirotor_pointing_model import MultirotorPointingModel
@@ -58,6 +59,7 @@ def _point(p):
 
 
 class GroundTargetMPC(QuadrotorMPC):
+    TRACK_LENGTH = 1000  # 100 s at 10 Hz
     MODEL_CLASS = MultirotorPointingModel
     MPC_CLASS = MultirotorPointingMPC
     TRAJECTORIES = QuadrotorMPC.TRAJECTORIES + ('ground_target',)
@@ -75,6 +77,11 @@ class GroundTargetMPC(QuadrotorMPC):
         self.fallback = False
         super().__init__()
         self.ground_target_pub = self.create_publisher(MarkerArray, '/px4_mpc/ground_target', 10)
+        # Ground track of the circle centre (like px4_visualizer's vehicle_path), 10 Hz, last
+        # TRACK_LENGTH points.
+        self.target_track_pub = self.create_publisher(Path, '/px4_mpc/target_track', 10)
+        self.target_track = Path()
+        self.target_track.header.frame_id = 'map'
         qos = QoSProfile(reliability=QoSReliabilityPolicy.RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
                          durability=QoSDurabilityPolicy.RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
                          history=QoSHistoryPolicy.RMW_QOS_POLICY_HISTORY_KEEP_LAST, depth=1)
@@ -94,7 +101,13 @@ class GroundTargetMPC(QuadrotorMPC):
         return np.concatenate([x0, self.body_rates])
 
     def extra_tunables(self):
+        v_manual = self.px4_limits['MPC_VEL_MANUAL']
         floats = {
+            # The circle moves at PX4 Position mode's full-stick speed (the base joystick mode keeps
+            # 2 m/s); its acceleration is what the circle allows (GroundTarget.limits).
+            'joystick_max_speed': (v_manual, 0.1, v_manual,
+                                   'joystick / ground_target: horizontal speed at full stick '
+                                   '[m/s]; default and max = PX4 MPC_VEL_MANUAL (Position mode)'),
             'target_radius': (1.0, 0.1, 10.0,
                               'ground_target: radius [m] of the circle the line\'s hit point must '
                               'stay inside'),
@@ -198,6 +211,18 @@ class GroundTargetMPC(QuadrotorMPC):
         if self.extras_count % 2:  # 25 Hz
             return
         stamp = self.get_clock().now().to_msg()
+        if target is not None and self.extras_count % 10 == 0:  # 10 Hz
+            pose = PoseStamped()
+            pose.header.frame_id = 'map'
+            pose.header.stamp = stamp
+            pose.pose.position = _point([target.position[0], target.position[1], 0.02])
+            pose.pose.orientation.w = 1.0
+            poses = self.target_track.poses
+            poses.append(pose)
+            if len(poses) > self.TRACK_LENGTH:
+                del poses[0]
+            self.target_track.header.stamp = stamp
+            self.target_track_pub.publish(self.target_track)
         markers = []
 
         def marker(mid, mtype, rgba, scale):

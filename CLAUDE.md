@@ -418,3 +418,15 @@ Results:
   | New | PASS: hit point inside 100% after takeoff, tilt ≤ 6°, rms rates 0.1 rad/s |
 - Stick steps at 3 m: hit point inside 100% of the time, t90 1.4 s (slower, limited by the geometry).
 - Loop 4.3 ms.
+
+### Circle speed and track (2026-12-10)
+- `joystick_max_speed`:
+  - Slider max is PX4 `MPC_VEL_MANUAL` (Position mode's full-stick speed, 10 m/s by default) in
+    both nodes.
+  - Ground-target default is that value. The base joystick default stays at 2 m/s.
+- Result on the x500 at 3 m, 1 m radius, tilt share 0.5:
+  - It reaches 9 m/s in 6.1 s, at the geometry-limited acceleration of about 1.4 m/s².
+  - The hit point stays inside the circle the whole time.
+  - Braking uses the same limit, so it needs about 35 m (7 s) to stop from 10 m/s.
+- `/px4_mpc/target_track`: the circle centre's ground track (nav_msgs/Path, 10 Hz, last 1000
+  points), drawn in RViz as "Circle track".

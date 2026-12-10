@@ -212,6 +212,7 @@ class QuadrotorMPC(Node):
     PX4_LIMITS = {
         'MPC_THR_HOVER': 0.73, 'MPC_THR_MIN': 0.12, 'MPC_THR_MAX': 1.0,
         'MC_ROLLRATE_MAX': 220.0, 'MC_PITCHRATE_MAX': 220.0, 'MC_YAWRATE_MAX': 200.0,
+        'MPC_VEL_MANUAL': 10.0,  # Position mode's horizontal speed at full stick
     }
 
     def declare_tunables(self):
@@ -255,7 +256,9 @@ class QuadrotorMPC(Node):
             'thrust_scale': (1.0, 0.5, 1.5, 'TESTING ONLY: scales the thrust actually sent (hidden mismatch)'),
             'circle_radius': (2.0, 0.2, 20.0, 'circle trajectory radius [m], about the marker'),
             'circle_speed': (1.0, 0.0, 5.0, 'circle trajectory speed [m/s]'),
-            'joystick_max_speed': (2.0, 0.1, 10.0, 'joystick: horizontal speed at full stick [m/s]'),
+            'joystick_max_speed': (2.0, 0.1, px4['MPC_VEL_MANUAL'],
+                                   'joystick: horizontal speed at full stick [m/s]; max = PX4 '
+                                   'MPC_VEL_MANUAL (Position mode)'),
             'joystick_max_climb': (1.0, 0.1, 5.0, 'joystick: climb/descent rate at full stick [m/s]'),
             'joystick_max_yaw_rate': (0.8, 0.05, yaw_rate_max, 'joystick: yaw rate at full stick [rad/s]'),
             'joystick_max_accel': (3.0, 0.0, 10.0,
@@ -269,6 +272,7 @@ class QuadrotorMPC(Node):
         for k, (lo, hi) in self.WEIGHT_RANGES.items():
             floats['weight_' + k] = (self.MPC_CLASS.DEFAULT_WEIGHTS[k], lo, hi, f'cost weight: {k}')
 
+        self.px4_limits = px4
         extra_floats, extra_others = self.extra_tunables()
         floats.update(extra_floats)
         for name, (default, lo, hi, desc) in floats.items():
