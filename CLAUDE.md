@@ -71,7 +71,8 @@ Gotchas:
 ## MPC demo (working as of 2026-12-10)
 
 ```bash
-~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh --fly  # --fly: auto arm + Offboard; --gui: Gazebo window too
+~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh --fly  # --fly: auto arm + Offboard; --gui: Gazebo window too;
+                                                       # --speed N: faster than real time
 ~/px4_ws/src/px4-mpc/scripts/stop_mpc_demo.sh
 ```
 
@@ -82,6 +83,8 @@ Gazebo runs headless by default: with both Gazebo and RViz open, WSLg reported
 `scripts/auto_fly.sh`, which waits for PX4, the MPC's offboard_control_mode stream and preflight
 checks, then switches to Offboard and arms; the MPC takes off by itself (~20 s after launch). Move the target with the RViz
 interactive marker (it calls `/set_pose`).
+`--speed 4` with RViz running measured 3.3x actual sim speed and the MPC at 43.5 Hz (2026-12-10):
+RViz and the visualizer add load the headless test doesn't have; the user found it fine to play with.
 
 ## Headless test (use this to check MPC changes)
 
