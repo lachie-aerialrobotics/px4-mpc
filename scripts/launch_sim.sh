@@ -19,6 +19,10 @@ PX4_DIR="$HOME/px4_ws/PX4-Autopilot-AAM"
 PX4_BUILD="$PX4_DIR/build/px4_sitl_default"
 QGC_EXE='C:\Program Files\QGroundControl\QGroundControl.exe'
 
+# Sim time: PX4 reads ROS message timestamps as its own (Gazebo) clock instead of syncing them to
+# the agent's wall clock. Matches the ROS side running with use_sim_time (gz_clock_bridge -> /clock).
+export PX4_PARAM_UXRCE_DDS_SYNCT=0
+
 # Render Gazebo on the NVIDIA GPU instead of the integrated one (WSLg / d3d12).
 export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA
 

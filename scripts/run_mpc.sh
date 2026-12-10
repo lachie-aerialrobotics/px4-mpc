@@ -9,6 +9,7 @@ source "$HOME/px4_ws/install/setup.bash"
 export ACADOS_SOURCE_DIR="$HOME/acados"
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HOME/acados/lib"
 export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA   # RViz on the NVIDIA GPU
+export GZ_IP=127.0.0.1   # same gz-transport interface as PX4's Gazebo, for gz_clock_bridge
 
 # The MPC generates and compiles its acados solver into the current folder at startup.
 mkdir -p "$HOME/px4_ws/mpc_run"

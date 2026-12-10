@@ -4,18 +4,19 @@
 # prints tracking metrics, and always tears everything down.
 #
 # Usage: test_mpc_headless.sh [--speed N] [--hold S] [--tol M] [--no-build]
-#   --speed N   EXPERIMENTAL, does not work yet: simulation speed factor (PX4_SIM_SPEED_FACTOR).
-#               At 2x PX4 took off, then lost Offboard and landed: the XRCE timesync stamps
-#               ROS messages with wall-clock time while PX4's clock runs N times faster, so PX4
-#               treats the MPC's setpoints as stale. Needs the ROS side on sim time (/clock,
-#               use_sim_time) to work. Default 1 (real time).
+#   --speed N   simulation speed factor (PX4_SIM_SPEED_FACTOR), default 4. Everything runs on
+#               Gazebo's sim time, but nothing makes Gazebo wait for the MPC: if one MPC update
+#               takes longer than 20/N ms of wall time, it falls behind and controls less often.
+#               The result prints the MPC's command rate in sim time to catch that (should be 50 Hz).
+#               Measured 2026-12-10: x4 keeps 50 Hz (MPC thread ~85% of a core); x8 saturates it
+#               (47.6 Hz) and Gazebo only reaches ~x6. Use --speed 1 for a real-time run.
 #   --hold S    seconds per setpoint (default 10; e.g. 6 for a quicker run)
 #   --tol M     pass tolerance in metres (default 0.3)
 #   --no-build  skip `make px4_sitl` (by default it runs and is a no-op if nothing changed)
 # Exit code: 0 pass, 1 tracking fail, 2 setup/startup error.
 # Logs and the trajectory CSV go to ~/px4_ws/test_logs/<timestamp>/.
 
-SPEED=1; HOLD=10; TOL=0.3; BUILD=1
+SPEED=4; HOLD=10; TOL=0.3; BUILD=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --speed) SPEED="$2"; shift 2 ;;
@@ -25,10 +26,6 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option: $1"; exit 2 ;;
     esac
 done
-
-if [ "$SPEED" != 1 ]; then
-    echo "WARNING: --speed $SPEED is experimental and currently fails (PX4 drops out of Offboard); see the header."
-fi
 
 SCRIPTS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 PX4_DIR="$HOME/px4_ws/PX4-Autopilot-AAM"
@@ -46,6 +43,7 @@ source /opt/ros/humble/setup.bash
 source "$HOME/px4_ws/install/setup.bash"
 export ACADOS_SOURCE_DIR="$HOME/acados"
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HOME/acados/lib"
+export GZ_IP=127.0.0.1   # same gz-transport interface as PX4's Gazebo, for gz_clock_bridge
 
 PIDS=()
 cleanup() {
@@ -59,15 +57,15 @@ cleanup() {
         [ $alive = 0 ] && break; sleep 1
     done
     for pid in "${PIDS[@]}"; do kill -9 "$pid" 2>/dev/null; done
-    pkill -f "[m]pc_quadrotor" 2>/dev/null
+    pkill -f "[m]pc_quadrotor|[g]z_clock_bridge" 2>/dev/null
     pkill -x px4 2>/dev/null
     pkill -f "^gz sim .*$PX4_DIR" 2>/dev/null
     # Wait for slow exits (Gazebo server, MPC node) so a back-to-back run starts clean.
     for _ in $(seq 1 10); do
-        pgrep -f "[m]pc_quadrotor|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" >/dev/null || break
+        pgrep -f "[m]pc_quadrotor|[g]z_clock_bridge|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" >/dev/null || break
         sleep 1
     done
-    pkill -9 -f "[m]pc_quadrotor|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" 2>/dev/null
+    pkill -9 -f "[m]pc_quadrotor|[g]z_clock_bridge|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" 2>/dev/null
     rm -f /tmp/px4-sock-* /tmp/px4_lock-*
 }
 trap cleanup EXIT
@@ -79,7 +77,7 @@ if [ $BUILD = 1 ]; then
 fi
 rm -f /tmp/px4-sock-* /tmp/px4_lock-*
 
-log "starting XRCE agent, PX4 + headless Gazebo (speed x$SPEED), MPC node"
+log "starting XRCE agent, PX4 + headless Gazebo (speed x$SPEED), MPC node (sim time)"
 "$HOME/.local/bin/MicroXRCEAgent" udp4 -p 8888 >"$LOG_DIR/agent.log" 2>&1 &
 PIDS+=($!); disown
 
@@ -87,13 +85,14 @@ PIDS+=($!); disown
 (
     cd "$PX4_BUILD/rootfs" || exit 1
     export PX4_SIM_MODEL=gz_x500 GZ_IP=127.0.0.1 HEADLESS=1
+    export PX4_PARAM_UXRCE_DDS_SYNCT=0   # sim time: see launch_sim.sh
     [ "$SPEED" != 1 ] && export PX4_SIM_SPEED_FACTOR="$SPEED"
     exec ../bin/px4 -d
 ) >"$LOG_DIR/px4.log" 2>&1 &
 PIDS+=($!); disown
 
 mkdir -p "$HOME/px4_ws/mpc_run"
-(cd "$HOME/px4_ws/mpc_run" && exec ros2 run px4_mpc mpc_quadrotor) >"$LOG_DIR/mpc.log" 2>&1 &
+(cd "$HOME/px4_ws/mpc_run" && exec ros2 launch px4_mpc mpc_quadrotor_launch.py rviz:=false) >"$LOG_DIR/mpc.log" 2>&1 &
 PIDS+=($!); disown
 
 # The x500 airframe sets NAV_DLL_ACT=2 (RTL on data-link loss), which also makes PX4 refuse to

@@ -58,6 +58,9 @@ class MultirotorRateMPC():
         ocp.model = model
 
         nx = model.x.size()[0]
+        # Cache the dimensions: rebuilding the casadi model just to read them cost ~2.5 ms per solve().
+        self.nx = nx
+        self.nu = model.u.size()[0]
         nu = model.u.size()[0]
         ny = nx + nu
         ny_e = nx
@@ -139,8 +142,8 @@ class MultirotorRateMPC():
             raise Exception(f'acados returned status {status}.')
 
         N = self.N
-        nx = self.model.get_acados_model().x.size()[0]
-        nu = self.model.get_acados_model().u.size()[0]
+        nx = self.nx
+        nu = self.nu
 
         simX = np.ndarray((N+1, nx))
         simU = np.ndarray((N, nu))

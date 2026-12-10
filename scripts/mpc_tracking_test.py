@@ -2,8 +2,8 @@
 """Fly the quadrotor MPC through a sequence of ENU setpoints and report tracking metrics.
 
 Expects PX4 SITL (armed, Offboard), the XRCE agent and the mpc_quadrotor node to be running
-(test_mpc_headless.sh sets all of that up). Times are the messages' timestamps, which the XRCE
-timesync translates to ROS (wall-clock) time: equal to sim time at real-time speed (speed 1).
+(test_mpc_headless.sh sets all of that up). Times are the messages' PX4 timestamps, which with
+UXRCE_DDS_SYNCT=0 are PX4's own clock, i.e. Gazebo sim time (at any --speed).
 
 Exit code: 0 if every step ends within --tol metres of its setpoint, 1 otherwise, 2 on setup errors.
 """
@@ -17,7 +17,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
-from px4_msgs.msg import VehicleLocalPosition, VehicleStatus
+from px4_msgs.msg import VehicleLocalPosition, VehicleStatus, VehicleRatesSetpoint
 from mpc_msgs.srv import SetPose
 
 # (label, x east, y north, z up). The first entry is the MPC's own default setpoint: it is
@@ -40,9 +40,18 @@ class Tracker(Node):
         self.create_subscription(VehicleLocalPosition, "/fmu/out/vehicle_local_position", self.on_pos, qos)
         # vehicle_status is a versioned topic in PX4 >= 1.16, hence the _v1 suffix.
         self.create_subscription(VehicleStatus, "/fmu/out/vehicle_status_v1", self.on_status, qos)
+        # The MPC's rate commands, to check it keeps its 50 Hz in sim time at --speed > 1
+        # (nothing makes Gazebo wait for it). Counted, not timed: sim time comes from PX4 above.
+        self.create_subscription(VehicleRatesSetpoint, "/fmu/in/vehicle_rates_setpoint", self.on_cmd,
+                                 QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                                            history=HistoryPolicy.KEEP_LAST, depth=100))
+        self.cmd_count = 0
         self.client = self.create_client(SetPose, "/set_pose")
         self.samples = []  # (t [s], x, y, z) in ENU; t = message timestamp (ROS time)
         self.armed = False
+
+    def on_cmd(self, msg):
+        self.cmd_count += 1
 
     def on_status(self, msg):
         self.armed = msg.arming_state == VehicleStatus.ARMING_STATE_ARMED
@@ -127,6 +136,7 @@ def main():
         print("ERROR: vehicle never armed")
         return 2
     node.samples = node.samples[-1:]
+    node.cmd_count = 0
 
     results, prev = [], node.samples[-1][1:]
     for i, (label, x, y, z) in enumerate(DEFAULT_STEPS):
@@ -149,12 +159,16 @@ def main():
             w.writerows(node.samples)
 
     ok = all(r[2] <= args.tol for r in results)
+    flown = node.samples[-1][0] - node.samples[0][0]
+    mpc_rate = node.cmd_count / flown if flown > 0 else 0.0
     print(f"\nMPC tracking test ({args.hold:g} s per step, tolerance {args.tol:g} m)")
     print(f"{'step':<18}{'target (E,N,U)':<20}{'final err':>10}{'settle':>9}{'overshoot':>11}{'rms':>8}")
     for label, tgt, final_err, settle, overshoot, rms in results:
         settle_s = f"{settle:.1f}s" if settle is not None else "never"
         print(f"{label:<18}{str(tgt):<20}{final_err:>9.3f}m{settle_s:>9}{overshoot:>10.2f}m{rms:>7.3f}m"
               f"{'' if final_err <= args.tol else '  FAIL'}")
+    note = "" if mpc_rate >= 45 else "  (below its 50 Hz: the MPC is not keeping up with the sim speed)"
+    print(f"MPC command rate: {mpc_rate:.1f} Hz in sim time{note}")
     print(f"RESULT: {'PASS' if ok else 'FAIL'}")
     node.destroy_node()
     rclpy.shutdown()

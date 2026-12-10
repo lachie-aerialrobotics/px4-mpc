@@ -12,6 +12,8 @@
   <depend>mpc_msgs</depend>
   <depend>px4_offboard</depend>
   <exec_depend>ros2launch</exec_depend>
+  <exec_depend>rosgraph_msgs</exec_depend>
+  <!-- gz_clock_bridge: Gazebo Harmonic Python bindings (python3-gz-transport13, python3-gz-msgs10, apt) -->
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
   <test_depend>ament_pep257</test_depend>

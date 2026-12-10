@@ -86,24 +86,53 @@ interactive marker (it calls `/set_pose`).
 ## Headless test (use this to check MPC changes)
 
 ```bash
-~/px4_ws/src/px4-mpc/scripts/test_mpc_headless.sh            # [--hold S] [--tol M] [--no-build]
+~/px4_ws/src/px4-mpc/scripts/test_mpc_headless.sh            # [--speed N] [--hold S] [--tol M] [--no-build]
 ```
 
 No windows, no QGC, no RViz: PX4 runs as a daemon (`bin/px4 -d`) with Gazebo's server only.
 It auto-arms, flies takeoff + 4 setpoint steps (`scripts/mpc_tracking_test.py`), prints final
-error / settling time / overshoot / RMS per step, and tears everything down. Exit 0 = PASS,
-1 = tracking FAIL, 2 = setup error. ~67 s wall time (`--hold 6` is quicker). Logs and
+error / settling time / overshoot / RMS per step plus the MPC's command rate in sim time, and tears
+everything down. Exit 0 = PASS, 1 = tracking FAIL, 2 = setup error. Runs at 4x real time by default:
+~24 s wall (~12 s startup + 50 s of sim flight); `--speed 1` takes ~64 s. Logs and
 `trajectory.csv` go to `~/px4_ws/test_logs/<timestamp>/` (px4.log, mpc.log, agent.log, auto_fly.log).
-Baseline on 2026-12-10: PASS, final errors ~0.05-0.07 m, settling ~2-3 s, overshoot < 0.1 m.
+Baseline on 2026-12-10 (sim time, x1/x2/x4/x8 all similar): PASS, final errors ~0.04-0.08 m,
+settling ~2-3 s, overshoot < 0.12 m.
 
 - Refuses to start if a sim / agent is already running: stop the demo first (`stop_mpc_demo.sh`).
 - Sets `NAV_DLL_ACT=0` for the run (the x500 airframe's 2 also blocks arming without a GCS) and
   resets it on exit, since SITL saves parameters across runs.
-- Faster than real time does not work yet (`--speed` is experimental): at 2x PX4 lost Offboard and
-  landed, because the XRCE timesync stamps ROS messages with wall-clock time while PX4's clock runs
-  faster. Would need the ROS side on sim time (/clock bridge, use_sim_time).
+- Speed limit is the MPC, not Gazebo: the Python MPC node is single-threaded and nothing makes
+  Gazebo wait for it. Measured 2026-12-10: x4 keeps 50 Hz (MPC thread ~85% of a core, Gazebo < 0.5
+  core); x8 saturates the MPC (47.6 Hz) and Gazebo only reaches ~x6. If the printed MPC rate drops
+  below ~45 Hz the result is not comparable (e.g. CPU busy with the user's ML training): rerun slower.
 - PX4 code changes are picked up (it runs `make px4_sitl` first, a no-op if unchanged); Python
-  changes in px4_mpc need no rebuild (symlink install); the acados solver is regenerated each start.
+  changes in px4_mpc need no rebuild (symlink install), except new executables in setup.py
+  (`colcon build --symlink-install --packages-select px4_mpc`); the acados solver is regenerated each start.
+
+## Sim time (everything runs on Gazebo's clock)
+
+- `gz_clock_bridge` (px4_mpc executable, started by the launch file) republishes gz
+  `/world/default/clock` as ROS `/clock` via the Gazebo Harmonic Python bindings: the apt
+  `ros-humble-ros-gz-bridge` targets Gazebo Fortress and cannot talk to Harmonic.
+- Every node in `mpc_quadrotor_launch.py` gets `use_sim_time` (launch arg, default true); the MPC
+  stamps its PX4 messages with `self.get_clock()`. Launch arg `rviz:=false` skips RViz, the marker
+  and the visualizer (used by the headless test).
+- PX4 runs with `UXRCE_DDS_SYNCT=0` (set via `PX4_PARAM_UXRCE_DDS_SYNCT=0` in `launch_sim.sh` and the
+  test): it then reads message timestamps as its own clock, which in SITL is Gazebo sim time.
+  Note SITL saves this param, so a plain `make px4_sitl gz_x500` keeps it at 0 too; a wall-clock ROS
+  node talking to that PX4 would have its Offboard setpoints rejected as stale.
+- Gotchas:
+  - The bridge must not subscribe before Gazebo publishes the clock: PX4's startup treats any
+    `/world/*/clock` in `gz topic -l` (subscribers included) as "Gazebo already running" and then
+    waits forever ("Timed out waiting for Gazebo world"). The bridge polls `topic_list()` first.
+  - A pip protobuf 7.x in `~/.local` (from tensorboard, the user's ML work; don't change it) breaks
+    gz-msgs10's generated code ("Descriptors cannot be created directly"). The bridge sets
+    `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python` before importing.
+  - `stop_mpc_demo.sh` and the test cleanup `pkill -f` patterns that include
+    "ros2 launch px4_mpc" and "gz_clock_bridge": run them in a Bash call whose own command line
+    doesn't contain those strings, or they kill the calling shell (exit 144).
+  - Background Bash tasks seem to run in a separate process namespace: `pgrep`/`top` from another
+    call can't see processes started there. Sample inside the same command.
 
 Fixes made for this firmware (`sim-fixes-ign`, PX4 >= 1.16):
 - PX4 publishes versioned topics with a suffix: the MPC subscribes `/fmu/out/vehicle_status_v1`

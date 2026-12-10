@@ -180,7 +180,7 @@ class QuadrotorMPC(Node):
     def cmdloop_callback(self):
         # Publish offboard control modes
         offboard_msg = OffboardControlMode()
-        offboard_msg.timestamp = int(Clock().now().nanoseconds / 1000)
+        offboard_msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
         offboard_msg.position=False
         offboard_msg.velocity=False
         offboard_msg.acceleration=False
@@ -212,7 +212,7 @@ class QuadrotorMPC(Node):
         thrust_command = -(thrust_rates[0] * 0.07 + 0.0)
         if self.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
             setpoint_msg = VehicleRatesSetpoint()
-            setpoint_msg.timestamp = int(Clock().now().nanoseconds / 1000)
+            setpoint_msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
             setpoint_msg.roll = float(thrust_rates[1])
             setpoint_msg.pitch = float(-thrust_rates[2])
             setpoint_msg.yaw = float(-thrust_rates[3])
