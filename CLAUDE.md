@@ -82,7 +82,8 @@ Gazebo runs headless by default: with both Gazebo and RViz open, WSLg reported
 "Remote Desktop is not responding". The MPC only commands PX4 in Offboard mode: `--fly` runs
 `scripts/auto_fly.sh`, which waits for PX4, the MPC's offboard_control_mode stream and preflight
 checks, then switches to Offboard and arms; the MPC takes off by itself (~20 s after launch). Move the target with the RViz
-interactive marker (it calls `/set_pose`).
+interactive marker: drag the arrows to move, the ring to set yaw (yellow arrow = target heading),
+then right-click > Command Pose (it calls `/set_pose`). The MPC's red arrow shows the active setpoint.
 `--speed 4` with RViz running measured 3.3x actual sim speed and the MPC at 43.5 Hz (2026-12-10):
 RViz and the visualizer add load the headless test doesn't have; the user found it fine to play with.
 
@@ -112,6 +113,28 @@ settling ~2-3 s, overshoot < 0.12 m.
   changes in px4_mpc need no rebuild (symlink install), except new executables in setup.py
   (`colcon build --symlink-install --packages-select px4_mpc`); the acados solver is regenerated each start.
 
+## Yaw tracking (added 2026-12-10)
+
+- `/set_pose` uses the yaw of the requested orientation (roll/pitch ignored). ENU: 0 = east, 90 = north.
+- No solver change for the frame: `mpc_quadrotor.py` rotates the state into a frame aligned with
+  the setpoint yaw (position error, velocity, and attitude relative to the setpoint heading)
+  before each solve. The MPC's cost drives attitude to identity, which in that frame is the
+  setpoint heading; its outputs (thrust, body rates) are body-frame, so nothing is rotated back.
+  Predicted path positions are rotated back for RViz.
+- Tuning was needed (`controllers/multirotor_rate_mpc.py`): originally qz weight 0.2 vs yaw-rate
+  weight 1000 and no terminal qz weight, so yaw was effectively uncontrolled (drifted 6-17 deg even
+  at a yaw-0 target; verified by rerunning the test with the old weights). Now `Q_QZ` = 640 (stage
+  and terminal) and `R_YAW` = 40 (LQR time constant ~ sqrt(4 R/Q) ~ 0.5 s). Yaw rate limit raised
+  from max_rate/2 (14 deg/s) to `model.max_yaw_rate` = 1 rad/s. Roll/pitch weights unchanged.
+- RViz marker: only the yaw ring is kept. Interactive marker controls act along the x axis of
+  their orientation, so the yaw ring is orientation (w=1, y=1); the original `rotate_z` (w=1, z=1)
+  was actually pitch, and the `move_y`/`move_z` names are swapped for the same reason (harmless).
+- Test steps include yaw targets; result shows yaw error and yaw settle time (`--yaw-tol`, default
+  5 deg). Baseline 2026-12-10: all yaw errors <= 0.1 deg, 90-180 deg turns settle in ~2.5-3.7 s.
+  `trajectory_yaw.csv` and `trajectory_cmd.csv` (the MPC's FRD rate commands) are saved too.
+- Pitfall hit: the NED->ENU quaternion formula `(w+z, x+y, x-y, w-z)` has norm sqrt(2): normalise
+  before extracting yaw, or yaw reads e.g. 116.6 instead of 90 (exact only at 0/180).
+
 ## Sim time (everything runs on Gazebo's clock)
 
 - `gz_clock_bridge` (px4_mpc executable, started by the launch file) republishes gz
@@ -132,8 +155,9 @@ settling ~2-3 s, overshoot < 0.12 m.
     gz-msgs10's generated code ("Descriptors cannot be created directly"). The bridge sets
     `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python` before importing.
   - `stop_mpc_demo.sh` and the test cleanup `pkill -f` patterns that include
-    "ros2 launch px4_mpc" and "gz_clock_bridge": run them in a Bash call whose own command line
-    doesn't contain those strings, or they kill the calling shell (exit 144).
+    "ros2 launch px4_mpc", "gz_clock_bridge" and "mpc_quadrotor": run them in a Bash call whose own
+    command line doesn't contain those strings (e.g. editing mpc_quadrotor.py in the same call),
+    or they kill the calling shell (exit 144). Edit and test in separate calls.
   - Background Bash tasks seem to run in a separate process namespace: `pgrep`/`top` from another
     call can't see processes started there. Sample inside the same command.
 

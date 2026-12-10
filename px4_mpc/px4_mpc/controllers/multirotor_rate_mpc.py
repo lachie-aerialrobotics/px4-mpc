@@ -69,9 +69,18 @@ class MultirotorRateMPC():
         ocp.dims.N = N_horizon
 
         # set cost
-        Q_mat = 2*np.diag([1e1, 1e1, 1e1, 1e1, 1e1, 1e1, 0.0, 0.1, 0.1, 0.1])
+        # Yaw: roll and pitch are driven by the position cost, but yaw is not, so yaw is set only
+        # by the qz weight against the yaw-rate weight. Previously (qz 0.2 vs yaw rate 1000, and
+        # no terminal qz weight) yaw was effectively uncontrolled. qz ~ yaw_err / 2, so for small
+        # errors this is an LQR with time constant ~ sqrt(4 * R_yaw / Q_qz) ~ 0.5 s.
+        Q_QZ = 2*3.2e2
+        R_YAW = 2*2e1
+        Q_mat = 2*np.diag([1e1, 1e1, 1e1, 1e1, 1e1, 1e1, 0.0, 0.1, 0.1, 0.0])
+        Q_mat[9, 9] = Q_QZ
         Q_e = 2*np.diag([3e2, 3e2, 3e2, 1e2, 1e2, 1e2, 0.0, 0.0, 0.0, 0.0])
-        R_mat = 2*np.diag([1e1, 5e2, 5e2, 5e2])
+        Q_e[9, 9] = Q_QZ
+        R_mat = 2*np.diag([1e1, 5e2, 5e2, 0.0])
+        R_mat[3, 3] = R_YAW
 
         # TODO: How do you add terminal costs?
 
@@ -94,8 +103,9 @@ class MultirotorRateMPC():
         ocp.cost.yref_e = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
 
         # set constraints
-        ocp.constraints.lbu = np.array([0.0, -wmax, -wmax, -0.5*wmax])
-        ocp.constraints.ubu = np.array([+Fmax,  wmax, wmax, 0.5*wmax])
+        wmax_yaw = self.model.max_yaw_rate
+        ocp.constraints.lbu = np.array([0.0, -wmax, -wmax, -wmax_yaw])
+        ocp.constraints.ubu = np.array([+Fmax,  wmax, wmax, wmax_yaw])
         ocp.constraints.idxbu = np.array([0, 1, 2, 3])
 
         ocp.constraints.x0 = x0

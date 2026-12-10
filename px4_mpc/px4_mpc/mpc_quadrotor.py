@@ -56,6 +56,27 @@ from px4_msgs.msg import VehicleRatesSetpoint
 
 from mpc_msgs.srv import SetPose
 
+def yaw_from_quaternion(w, x, y, z):
+    """Yaw (rotation about z, rad) of a (w, x, y, z) quaternion."""
+    return np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+def yaw_rotation(yaw):
+    """3x3 rotation matrix about z by yaw (rad)."""
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def quaternion_multiply(q1, q2):
+    """Hamilton product q1 * q2 of (w, x, y, z) quaternions."""
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return np.array([w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+                     w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                     w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                     w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2])
+
+
 def vector2PoseMsg(frame_id, position, attitude):
     pose_msg = PoseStamped()
     # msg.header.stamp = Clock().now().nanoseconds / 1000
@@ -128,6 +149,7 @@ class QuadrotorMPC(Node):
         self.vehicle_local_position = np.array([0.0, 0.0, 0.0])
         self.vehicle_local_velocity = np.array([0.0, 0.0, 0.0])
         self.setpoint_position = np.array([0.0, 0.0, 3.0])
+        self.setpoint_yaw = 0.0  # rad, ENU (0 = facing east, counter-clockwise positive)
 
     def vehicle_attitude_callback(self, msg):
         # PX4 attitude (world NED, body FRD) -> world ENU, body FLU, as (qw, qx, qy, qz).
@@ -152,17 +174,18 @@ class QuadrotorMPC(Node):
         # print("  - offboard status: ", VehicleStatus.NAVIGATION_STATE_OFFBOARD)
         self.nav_state = msg.nav_state
     
-    def publish_reference(self, pub, reference):
+    def publish_reference(self, pub, reference, yaw=0.0):
+        """Setpoint marker for RViz: an arrow at the setpoint pointing along the setpoint yaw."""
         msg = Marker()
         msg.action = Marker.ADD
         msg.header.frame_id = "map"
         # msg.header.stamp = Clock().now().nanoseconds / 1000
         msg.ns = "arrow"
         msg.id = 1
-        msg.type = Marker.SPHERE
-        msg.scale.x = 0.5
-        msg.scale.y = 0.5
-        msg.scale.z = 0.5
+        msg.type = Marker.ARROW
+        msg.scale.x = 1.0   # arrow length
+        msg.scale.y = 0.15  # shaft diameter
+        msg.scale.z = 0.25  # head diameter
         msg.color.r = 1.0
         msg.color.g = 0.0
         msg.color.b = 0.0
@@ -170,10 +193,10 @@ class QuadrotorMPC(Node):
         msg.pose.position.x = reference[0]
         msg.pose.position.y = reference[1]
         msg.pose.position.z = reference[2]
-        msg.pose.orientation.w = 1.0
+        msg.pose.orientation.w = float(np.cos(yaw / 2.0))
         msg.pose.orientation.x = 0.0
         msg.pose.orientation.y = 0.0
-        msg.pose.orientation.z = 0.0
+        msg.pose.orientation.z = float(np.sin(yaw / 2.0))
 
         pub.publish(msg)
 
@@ -188,24 +211,33 @@ class QuadrotorMPC(Node):
         offboard_msg.body_rate = True
         self.publisher_offboard_mode.publish(offboard_msg)
 
-        error_position = self.vehicle_local_position - self.setpoint_position
+        # Yaw tracking: the MPC's cost drives the attitude to identity (level, yaw 0) and the
+        # position error to zero. Express the state in a frame rotated by the setpoint yaw, so
+        # "yaw 0" in that frame is the setpoint heading. Rotating the world frame about z leaves
+        # gravity, and so the dynamics, unchanged, and the MPC's outputs (thrust and body rates)
+        # are in the body frame, so they need no rotating back.
+        R_ref = yaw_rotation(self.setpoint_yaw)  # setpoint frame -> world (ENU)
+        error_position = R_ref.T @ (self.vehicle_local_position - self.setpoint_position)
+        velocity = R_ref.T @ self.vehicle_local_velocity
+        half = self.setpoint_yaw / 2.0
+        q_ref_inv = np.array([np.cos(half), 0.0, 0.0, -np.sin(half)])
+        attitude = quaternion_multiply(q_ref_inv, self.vehicle_attitude)
+        if attitude[0] < 0.0:
+            attitude = -attitude  # same rotation; keep qw >= 0 so the cost takes the short way round
 
-        x0 = np.array([error_position[0], error_position[1], error_position[2],
-         self.vehicle_local_velocity[0], self.vehicle_local_velocity[1], self.vehicle_local_velocity[2], 
-         self.vehicle_attitude[0], self.vehicle_attitude[1], self.vehicle_attitude[2], self.vehicle_attitude[3]]).reshape(10, 1)
+        x0 = np.concatenate([error_position, velocity, attitude]).reshape(10, 1)
 
         u_pred, x_pred = self.mpc.solve(x0)
 
-        idx = 0
         predicted_path_msg = Path()
         for predicted_state in x_pred:
-            idx = idx + 1
-                # Publish time history of the vehicle path
-            predicted_pose_msg = vector2PoseMsg('map', predicted_state[0:3] + self.setpoint_position, np.array([1.0, 0.0, 0.0, 0.0]))
+            # Predicted positions are in the setpoint frame: rotate back to the world frame.
+            position = R_ref @ predicted_state[0:3] + self.setpoint_position
+            predicted_pose_msg = vector2PoseMsg('map', position, np.array([1.0, 0.0, 0.0, 0.0]))
             predicted_path_msg.header = predicted_pose_msg.header
             predicted_path_msg.poses.append(predicted_pose_msg)
         self.predicted_path_pub.publish(predicted_path_msg)
-        self.publish_reference(self.reference_pub, self.setpoint_position)
+        self.publish_reference(self.reference_pub, self.setpoint_position, self.setpoint_yaw)
 
         thrust_rates = u_pred[0, :]
         # Hover thrust = 0.73
@@ -225,6 +257,13 @@ class QuadrotorMPC(Node):
         self.setpoint_position[0] = request.pose.position.x
         self.setpoint_position[1] = request.pose.position.y
         self.setpoint_position[2] = request.pose.position.z
+        # Only the yaw of the requested orientation is used (roll/pitch are not controllable
+        # independently of position on a quadrotor). An all-zero quaternion means yaw 0.
+        o = request.pose.orientation
+        if o.w == 0.0 and o.x == 0.0 and o.y == 0.0 and o.z == 0.0:
+            self.setpoint_yaw = 0.0
+        else:
+            self.setpoint_yaw = float(yaw_from_quaternion(o.w, o.x, o.y, o.z))
 
         return response
 

@@ -69,10 +69,25 @@ def makeBox(msg):
     return marker
 
 
+def makeHeadingArrow(msg):
+    """Arrow along the marker's x axis: shows the setpoint yaw the MPC will turn to."""
+    marker = Marker()
+    marker.type = Marker.ARROW
+    marker.scale.x = msg.scale * 1.0
+    marker.scale.y = msg.scale * 0.1
+    marker.scale.z = msg.scale * 0.2
+    marker.color.r = 1.0
+    marker.color.g = 1.0
+    marker.color.b = 0.0
+    marker.color.a = 1.0
+    return marker
+
+
 def makeBoxControl(msg):
     control = InteractiveMarkerControl()
     control.always_visible = True
     control.markers.append(makeBox(msg))
+    control.markers.append(makeHeadingArrow(msg))
     msg.controls.append(control)
     return control
 
@@ -130,7 +145,11 @@ def make6DofMarker(server, menu_handler, process_feedback, fixed, interaction_mo
             int_marker.controls.append(control)
 
         # Rotation controls
-        for axis, name in [(1.0, 'rotate_x'), (2.0, 'rotate_y'), (3.0, 'rotate_z')]:
+        # Yaw only: the MPC uses just the yaw of the commanded orientation. A control acts along
+        # the x axis of its orientation, so rotation about world z needs orientation (w=1, y=1)
+        # (as in the ROS interactive_markers tutorial), i.e. the axis-2.0 entry here. The move_y /
+        # move_z names above are swapped for the same reason (harmless: all three axes exist).
+        for axis, name in [(2.0, 'rotate_yaw')]:
             control = InteractiveMarkerControl()
             control.orientation.w = 1.0
             control.orientation.x = float(axis == 1.0)
