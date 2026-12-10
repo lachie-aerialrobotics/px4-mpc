@@ -20,8 +20,9 @@ sim_model_env() {
             export PX4_PARAM_MPC_THR_HOVER=0.72
             ;;
         gz_tricopter_base)
-            # Airframe 22001 leaves MPC_THR_HOVER at PX4's default 0.5; PX4's hover thrust
-            # estimate in SITL is ~0.355 (measured 2026-12-10).
+            # Airframe 22001 leaves MPC_THR_HOVER at PX4's default 0.5. With the MN605-S KV320 +
+            # P22x6.6 motor model (6S data) the predicted hover command is 0.356 and PX4's hover
+            # thrust estimate in SITL is ~0.354 (measured 2026-12-10).
             export PX4_PARAM_MPC_THR_HOVER=0.36
             ;;
     esac
