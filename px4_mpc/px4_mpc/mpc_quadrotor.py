@@ -213,6 +213,7 @@ class QuadrotorMPC(Node):
         'MPC_THR_HOVER': 0.73, 'MPC_THR_MIN': 0.12, 'MPC_THR_MAX': 1.0,
         'MC_ROLLRATE_MAX': 220.0, 'MC_PITCHRATE_MAX': 220.0, 'MC_YAWRATE_MAX': 200.0,
         'MPC_VEL_MANUAL': 10.0,  # Position mode's horizontal speed at full stick
+        'MPC_ACC_HOR_MAX': 5.0,  # Position mode's horizontal acceleration limit
     }
 
     def declare_tunables(self):
@@ -441,7 +442,8 @@ class QuadrotorMPC(Node):
 
         R = quaternion_to_rotation(self.vehicle_attitude)
         thrust_accel = self.last_thrust * self.model.g / self.hover_thrust
-        a_model = R @ np.array([0.0, 0.0, thrust_accel]) + np.array([0.0, 0.0, -self.model.g])
+        a_model = (R @ np.array([0.0, 0.0, thrust_accel]) + np.array([0.0, 0.0, -self.model.g])
+                   + self.model_acceleration_extra())
         residual = self.vehicle_local_acceleration - a_model
         alpha = min(1.0, dt / self.disturbance_tau)
         self.disturbance += alpha * (residual - self.disturbance)
@@ -578,7 +580,7 @@ class QuadrotorMPC(Node):
         yref_e = np.concatenate([p_rel[N], v_rel[N], q_ref[N]])
         self.set_mpc_params(ref, origin, R_ref, d_frame, yref, yref_e)
 
-        u_pred, x_pred = self.mpc.solve(x0)
+        u_pred, x_pred = self.solve_mpc(x0)
         self.publish_extras(x_pred, origin, R_ref)
 
         if self.loop_count % 5 == 0:  # 10 Hz: building the Path costs ~0.6 ms
@@ -631,6 +633,15 @@ class QuadrotorMPC(Node):
     def carrot_config(self, cfg):
         """The stick reference's settings (a subclass's trajectory may need more)."""
         return cfg
+
+    def model_acceleration_extra(self):
+        """Acceleration terms a subclass's model has beyond thrust and gravity (e.g. drag), so
+        the disturbance estimate only picks up what that model is missing."""
+        return np.zeros(3)
+
+    def solve_mpc(self, x0):
+        """(u_pred, x_pred) for initial state x0; a subclass may guard it."""
+        return self.mpc.solve(x0)
 
     def augment_state(self, x0):
         """The solver's initial state from the base 10 ([position error, velocity, attitude] in

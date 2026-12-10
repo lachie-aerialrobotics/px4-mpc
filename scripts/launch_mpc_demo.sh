@@ -39,6 +39,8 @@ DISTRO="${WSL_DISTRO_NAME:-Ubuntu-22.04}"
 SIM_ARGS=(--headless)
 [ $GUI = 1 ] && SIM_ARGS=()
 SIM_ARGS+=(--speed "$SPEED" --model "$MODEL")
+source "$SCRIPTS/sim_models.sh"
+MPC_ARGS=($(sim_model_mpc_args "$(sim_model_name "$MODEL")") "${MPC_ARGS[@]}")
 
 # Windows Terminal treats a standalone ";" argument as "next tab". Passed as its own
 # argument it reaches wt.exe intact; never embed ";" inside a tab's command.

@@ -126,6 +126,10 @@ class StickCarrot:
     instead of where the carrot happened to be. max_accel = 0: velocity steps, no braking reset.
     """
 
+    # Leash reached: True = stop (velocity 0) and wait for the vehicle; False = hold position but
+    # keep the velocity (GroundTarget: a zeroed velocity would look like a big stick change).
+    LEASH_STOPS = True
+
     def __init__(self, position, yaw, t):
         self.position = np.array(position, dtype=float)
         self.yaw = float(yaw)
@@ -145,18 +149,7 @@ class StickCarrot:
         self.t = float(t)
         self.min_altitude = cfg['min_altitude']
         self.max_accel = cfg['max_accel']
-        if sticks is None:
-            roll = pitch = yaw = thr = 0.0
-        else:
-            roll, pitch, yaw, thr = (_deadband(s, cfg['deadband']) for s in sticks)
-        c, s = math.cos(self.yaw), math.sin(self.yaw)
-        forward, right = np.array([c, s, 0.0]), np.array([s, -c, 0.0])
-        horizontal = pitch * forward + roll * right
-        n = np.linalg.norm(horizontal)
-        if n > 1.0:
-            horizontal /= n  # diagonal stick: no faster than max_speed
-        target = cfg['max_speed'] * horizontal + np.array([0.0, 0.0, cfg['max_climb'] * thr])
-        self.yaw_rate = -cfg['max_yaw_rate'] * yaw  # ENU yaw is counter-clockwise positive
+        target, self.yaw_rate = self.stick_targets(sticks, cfg)
 
         if self.max_accel > 0.0:
             # Release (horizontal / vertical separately): brake from the vehicle's actual state.
@@ -180,12 +173,27 @@ class StickCarrot:
         new_dist = np.linalg.norm(new_position - vehicle_position)
         if new_dist <= max(cfg['leash'], old_dist):
             self.position = new_position
-        else:
+        elif self.LEASH_STOPS:
             self.velocity = np.zeros(3)  # waiting for the vehicle
         self.yaw += self.yaw_rate * dt
         if self.position[2] < self.min_altitude:
             self.position[2] = self.min_altitude
             self.velocity[2] = max(self.velocity[2], 0.0)
+
+    def stick_targets(self, sticks, cfg):
+        """(target velocity (3,) ENU, target yaw rate) the sticks command."""
+        if sticks is None:
+            roll = pitch = yaw = thr = 0.0
+        else:
+            roll, pitch, yaw, thr = (_deadband(s, cfg['deadband']) for s in sticks)
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        forward, right = np.array([c, s, 0.0]), np.array([s, -c, 0.0])
+        horizontal = pitch * forward + roll * right
+        n = np.linalg.norm(horizontal)
+        if n > 1.0:
+            horizontal /= n  # diagonal stick: no faster than max_speed
+        target = cfg['max_speed'] * horizontal + np.array([0.0, 0.0, cfg['max_climb'] * thr])
+        return target, -cfg['max_yaw_rate'] * yaw  # ENU yaw is counter-clockwise positive
 
     def _approach(self, v, target, dt):
         """Velocity after dt moving toward target at max_accel (horizontal, vertical separately)."""
@@ -254,6 +262,10 @@ class GroundTarget(StickCarrot):
     def __init__(self, centre, height, yaw, t, angle):
         super().__init__(np.array([centre[0], centre[1], height], dtype=float), yaw, t)
         self.angle = float(angle)
+        self.manoeuvre = False  # see update()
+        # Stick input relative to the circle's motion, for display: a horizontal vector scaled so
+        # that the manoeuvre threshold is the circle's radius (see update()).
+        self.input_vector = np.zeros(2)
 
     @classmethod
     def from_vehicle_reference(cls, position, yaw, t, angle):
@@ -263,6 +275,7 @@ class GroundTarget(StickCarrot):
         return cls(centre, position[2], yaw, t, angle)
 
     G = 9.81
+    LEASH_STOPS = False
 
     def limits(self, height, radius, tilt_share):
         """(max acceleration [m/s^2], max yaw acceleration [rad/s^2]) the circle allows.
@@ -280,14 +293,47 @@ class GroundTarget(StickCarrot):
         return a_max, a_max / L
 
     def update(self, t, sticks, cfg, vehicle_position, vehicle_velocity):
-        """As StickCarrot.update, with cfg also holding target_radius and tilt_share: the
-        acceleration and yaw acceleration are limited to what the circle allows (limits()), and
-        the leash to the radius."""
+        """As StickCarrot.update, in two stages. cfg also holds target_radius, tilt_share,
+        manoeuvre_accel, manoeuvre_speed_change and manoeuvre_yaw_rate_change.
+
+        Precise (small corrections): acceleration and yaw acceleration limited to what the circle
+        allows (limits()), leash at most the radius; the controller enforces the circle.
+        Manoeuvre: entered when the sticks ask for a velocity more than manoeuvre_speed_change
+        from the circle's current one (or a yaw rate more than manoeuvre_yaw_rate_change from
+        its current one), which includes releasing the sticks at speed. The circle then
+        accelerates / brakes at manoeuvre_accel, yaw rate steps, normal leash; the controller lets
+        the hit point leave the circle. Ends once the circle has reached the commanded velocity
+        and yaw rate (within a fifth of the thresholds).
+        """
         dt = max(0.0, min(float(t) - self.t, 0.5))
-        a_max, yaw_acc_max = self.limits(self.position[2], cfg['target_radius'], cfg['tilt_share'])
+        target, target_yaw_rate = self.stick_targets(sticks, cfg)
+        dv_vec = target[:2] - self.velocity[:2]
+        dv = np.linalg.norm(dv_vec)
+        dw = abs(target_yaw_rate - self.yaw_rate)
+        # Display vector: the commanded velocity change, length = radius x (how far towards the
+        # manoeuvre threshold, speed or yaw rate, whichever is further), so it reaches the circle
+        # exactly where a manoeuvre starts. Pure yaw input points sideways (left = anticlockwise).
+        ratio = max(dv / cfg['manoeuvre_speed_change'], dw / cfg['manoeuvre_yaw_rate_change'])
+        if dv > 0.05:
+            direction = dv_vec / dv
+        else:
+            side = math.copysign(1.0, target_yaw_rate - self.yaw_rate)
+            direction = side * np.array([-math.sin(self.yaw), math.cos(self.yaw)])
+        self.input_vector = cfg['target_radius'] * ratio * direction
+        if dv > cfg['manoeuvre_speed_change'] or dw > cfg['manoeuvre_yaw_rate_change']:
+            self.manoeuvre = True
+        elif (self.manoeuvre and dv < 0.2 * cfg['manoeuvre_speed_change']
+              and dw < 0.2 * cfg['manoeuvre_yaw_rate_change']):
+            self.manoeuvre = False
         cfg = dict(cfg)
-        cfg['max_accel'] = min(cfg['max_accel'], a_max) if cfg['max_accel'] > 0.0 else a_max
-        cfg['leash'] = min(cfg['leash'], cfg['target_radius'])
+        if self.manoeuvre:
+            cfg['max_accel'] = cfg['manoeuvre_accel']
+            yaw_acc_max = 1e9  # yaw rate steps
+        else:
+            a_max, yaw_acc_max = self.limits(self.position[2], cfg['target_radius'],
+                                             cfg['tilt_share'])
+            cfg['max_accel'] = min(cfg['max_accel'], a_max) if cfg['max_accel'] > 0.0 else a_max
+            cfg['leash'] = min(cfg['leash'], cfg['target_radius'])
         # The carrot is compared with (leash) and reset to (brake on release) where a level
         # vehicle at the vehicle's position and the circle's heading would point.
         L = max(vehicle_position[2], 0.0) / math.tan(self.angle)

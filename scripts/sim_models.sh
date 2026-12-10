@@ -11,6 +11,16 @@ sim_model_name() {
     case "$m" in gz_*) echo "$m" ;; *) echo "gz_$m" ;; esac
 }
 
+# MPC launch arguments for a model (prepended, so the caller's own arguments win).
+sim_model_mpc_args() {
+    case "$1" in
+        # Linear rotor drag [1/s] = rotors * rotorDragCoefficient * hover rotor speed / mass, from
+        # the Gazebo models (used by mpc_ground_target's model).
+        gz_x500) echo "drag_coefficient:=0.12" ;;
+        gz_tricopter_base) echo "drag_coefficient:=0.016" ;;
+    esac
+}
+
 sim_model_env() {
     case "$1" in
         gz_x500)

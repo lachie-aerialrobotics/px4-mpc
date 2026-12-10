@@ -45,7 +45,7 @@ class MultirotorPointingMPC(MultirotorRateMPC):
     def init_params(self, params):
         params[18:18 + self.model.N_EXTRA] = self.pointing_params(
             1, np.zeros((1, 2)), self.INACTIVE_RADIUS, 0.0, np.radians(70.0),
-            self.INACTIVE_COS_TILT, 0.08, 0.5)[0]
+            self.INACTIVE_COS_TILT, 0.08, 0.5, 0.0)[0]
 
     def cost_expressions(self, model):
         # As the base cost, on the first 10 states (the rate states have no reference: the
@@ -107,9 +107,10 @@ class MultirotorPointingMPC(MultirotorRateMPC):
             self.apply_weights()
 
     @staticmethod
-    def pointing_params(n, centres, radius, ground_z, angle, cos_tilt_max, tau_rp, tau_yaw):
-        """Extra parameter block (n, 8) for set_stage_params: centres (n, 2) in the MPC frame."""
-        extra = np.empty((n, 8))
+    def pointing_params(n, centres, radius, ground_z, angle, cos_tilt_max, tau_rp, tau_yaw,
+                        drag):
+        """Extra parameter block (n, 9) for set_stage_params: centres (n, 2) in the MPC frame."""
+        extra = np.empty((n, 9))
         extra[:, 0:2] = centres
         extra[:, 2] = radius
         extra[:, 3] = ground_z
@@ -117,4 +118,5 @@ class MultirotorPointingMPC(MultirotorRateMPC):
         extra[:, 5] = cos_tilt_max
         extra[:, 6] = tau_rp
         extra[:, 7] = tau_yaw
+        extra[:, 8] = drag
         return extra

@@ -77,6 +77,8 @@ def generate_launch_description():
             LaunchConfiguration('disturbance_time_constant'), value_type=float),
         'thrust_scale': ParameterValue(LaunchConfiguration('thrust_scale'), value_type=float),
         'trajectory': LaunchConfiguration('trajectory'),
+        # Used by mpc_ground_target only (undeclared parameters are ignored by mpc_quadrotor).
+        'drag_coefficient': ParameterValue(LaunchConfiguration('drag_coefficient'), value_type=float),
     }
 
     return LaunchDescription([
@@ -88,6 +90,7 @@ def generate_launch_description():
         DeclareLaunchArgument('thrust_scale', default_value='1.0'),
         DeclareLaunchArgument('trajectory', default_value='hover'),
         DeclareLaunchArgument('controller', default_value='mpc_quadrotor'),
+        DeclareLaunchArgument('drag_coefficient', default_value='0.0'),
         Node(
             package='px4_mpc',
             executable='gz_clock_bridge',

@@ -7,6 +7,9 @@ Differences from the base MultirotorRateModel (which stays as it is):
     only cares about position, but here attitude moves the controlled output directly (see
     below), and an MPC that thinks attitude is instant uses it as a fast actuator. PX4's lag
     (~0.08 s roll/pitch, ~0.5 s yaw in SITL) then turns into a limit cycle.
+  * Linear horizontal drag, -drag * v_xy (rotor drag: about 0.12 /s on the x500, 1.2 m/s^2 at
+    10 m/s). The base model leaves drag to the disturbance estimate d, which is fine at 2 m/s but
+    at 10 m/s the estimate lags behind the speed and pushes the vehicle after it stops.
   * A line leaves the body forward and `angle` below the body x axis (FLU body:
     d_B = [cos(angle), 0, -sin(angle)]). It moves with the body, so it tilts with roll and pitch.
     Its intersection with the ground plane z = z_g is
@@ -34,7 +37,7 @@ def _rotation(q):
 class MultirotorPointingModel(MultirotorRateModel):
     # Runtime parameters after the base model's 18:
     EXTRA = ('target_cx', 'target_cy', 'target_r', 'ground_z', 'line_angle', 'cos_tilt_max',
-             'tau_rp', 'tau_yaw')
+             'tau_rp', 'tau_yaw', 'drag')
     N_EXTRA = len(EXTRA)
     NX = 13
     # The line's world z component is kept below this in the hit-point formula, so t stays finite.
@@ -70,7 +73,8 @@ class MultirotorPointingModel(MultirotorRateModel):
         cos_tilt_max = cs.MX.sym('cos_tilt_max')
         tau_rp = cs.MX.sym('tau_rp')
         tau_yaw = cs.MX.sym('tau_yaw')
-        model.p = cs.vertcat(T_hover, d, r, c, r_c, z_g, angle, cos_tilt_max, tau_rp, tau_yaw)
+        drag = cs.MX.sym('drag')
+        model.p = cs.vertcat(T_hover, d, r, c, r_c, z_g, angle, cos_tilt_max, tau_rp, tau_yaw, drag)
         self.ref_param = r
 
         R = _rotation(q)
@@ -82,7 +86,8 @@ class MultirotorPointingModel(MultirotorRateModel):
         tau = cs.vertcat(tau_rp, tau_rp, tau_yaw)
         f_expl = cs.vertcat(v,
                             cs.mtimes(R, cs.vertcat(0.0, 0.0, thrust_accel))
-                            + cs.vertcat(0.0, 0.0, -self.g) + d,
+                            + cs.vertcat(0.0, 0.0, -self.g) + d
+                            - drag * cs.vertcat(v[0], v[1], 0.0),
                             0.5 * cs.mtimes(omega, q),
                             (w_cmd - w) / tau)
         xdot = cs.MX.sym('xdot', self.NX)

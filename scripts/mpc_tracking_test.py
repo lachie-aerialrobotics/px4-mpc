@@ -224,7 +224,8 @@ AGGRESSIVE = [((0, 0, 1, 0), 5.0), ((0, 0, 0, 0), 2.0),
 
 
 def stick_script(node, args, sticks, fly, stop, th):
-    """Fly AGGRESSIVE; FAIL if the vehicle runs away (> 30 m from start) or drops below 1 m."""
+    """Fly AGGRESSIVE; FAIL if the vehicle drops below 1 m, ends up > 100 m from the start or has
+    not settled at the end (> 0.5 m travel in the last 2 s)."""
     try:
         fly(6.0)
         p0 = node.samples[-1][1:]
@@ -243,10 +244,12 @@ def stick_script(node, args, sticks, fly, stop, th):
     far = max(math.dist(s[1:3], p0[0:2]) for s in flown)
     low = min(s[3] for s in flown[int(len(flown) * 0.2):])  # after the climb has started
     top = max(s[3] for s in flown)
-    ok = far < 30.0 and low > 1.0
+    last2 = [s for s in flown if s[0] >= flown[-1][0] - 2.0]
+    settle = math.dist(last2[0][1:], last2[-1][1:])
+    ok = far < 100.0 and low > 1.0 and settle < 0.5
     print(f"\nstick script (aggressive, {sum(d for _, d in AGGRESSIVE):g} s): max distance from start "
-          f"{far:.1f} m, altitude {low:.1f}..{top:.1f} m")
-    print("RESULT: " + ("PASS" if ok else "FAIL (ran away or dropped)"))
+          f"{far:.1f} m, altitude {low:.1f}..{top:.1f} m, travel in the last 2 s {settle:.2f} m")
+    print("RESULT: " + ("PASS" if ok else "FAIL (ran away, dropped or not settled)"))
     return 0 if ok else 1
 
 

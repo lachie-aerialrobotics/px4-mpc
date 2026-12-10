@@ -74,6 +74,9 @@ class GroundTargetMPC(QuadrotorMPC):
         self.extras_count = 0
         self.body_rates = np.zeros(3)  # FLU [rad/s], from PX4's odometry
         self.hit_ratio = 0.0           # measured hit point's distance from the centre / radius
+        self.last_u0 = None            # chatter detection (solve_mpc)
+        self.chatter_count = 0
+        self.chattering = False
         self.fallback = False
         super().__init__()
         self.ground_target_pub = self.create_publisher(MarkerArray, '/px4_mpc/ground_target', 10)
@@ -93,8 +96,65 @@ class GroundTargetMPC(QuadrotorMPC):
             self.body_rates[:] = (w[0], -w[1], -w[2])
 
     def carrot_config(self, cfg):
-        return dict(cfg, target_radius=float(self.tunables['target_radius']),
-                    tilt_share=float(self.tunables['target_tilt_share']))
+        t = self.tunables
+        return dict(cfg, target_radius=float(t['target_radius']),
+                    tilt_share=float(t['target_tilt_share']),
+                    manoeuvre_accel=float(t['manoeuvre_accel']),
+                    manoeuvre_speed_change=float(t['manoeuvre_speed_change']),
+                    manoeuvre_yaw_rate_change=float(t['manoeuvre_yaw_rate_change']))
+
+    def model_acceleration_extra(self):
+        v = self.vehicle_local_velocity
+        return -float(self.tunables['drag_coefficient']) * np.array([v[0], v[1], 0.0])
+
+    def solve_mpc(self, x0):
+        """Guarded solve. A solver error, a non-finite result, or commands that keep jumping
+        between opposite limits (the solver going unstable, seen before a crash) switch to
+        tracking (constraint off, like the base MPC), reset the solver and solve again; if that
+        fails too, hold attitude level-ish with hover thrust. Never sends garbage to PX4."""
+        try:
+            u, x = self.mpc.solve(x0)
+            ok = np.all(np.isfinite(u)) and np.all(np.isfinite(x))
+        except Exception as e:  # acados status != 0
+            ok, err = False, str(e)
+        else:
+            err = 'non-finite solution'
+        if ok:
+            self.check_chatter(u[0])
+            if not self.chattering:
+                return u, x
+            err = 'commands chattering between limits'
+        self.get_logger().warn(f'MPC: {err}; tracking mode, solver reset')
+        self.chattering = False
+        self.chatter_count = 0
+        self.fallback = True
+        self.mpc.set_pointing(False)
+        self.mpc.ocp_solver.reset()
+        try:
+            u, x = self.mpc.solve(x0)
+            if np.all(np.isfinite(u)) and np.all(np.isfinite(x)):
+                return u, x
+        except Exception:
+            pass
+        self.get_logger().error('MPC: solve failed after reset, sending hover thrust and level')
+        n, nx = self.mpc.N, self.mpc.nx
+        u = np.zeros((n, 4))
+        u[:, 0] = self.hover_thrust
+        q = x0[6:10]  # MPC frame attitude: rate command levels it (small-angle)
+        u[:, 1] = np.clip(-4.0 * q[1], -1.0, 1.0)
+        u[:, 2] = np.clip(-4.0 * q[2], -1.0, 1.0)
+        return u, np.tile(x0, (n + 1, 1))
+
+    def check_chatter(self, u0):
+        """Count consecutive steps whose roll or pitch command flips sign at its limit."""
+        lim = float(self.tunables['max_rate']) * 0.95
+        prev = self.last_u0
+        self.last_u0 = np.array(u0)
+        if prev is None:
+            return
+        flip = any(abs(u0[i]) > lim and abs(prev[i]) > lim and u0[i] * prev[i] < 0 for i in (1, 2))
+        self.chatter_count = self.chatter_count + 1 if flip else 0
+        self.chattering = self.chatter_count >= 4
 
     def augment_state(self, x0):
         # The model's rate states start from the measured body rates.
@@ -117,10 +177,25 @@ class GroundTargetMPC(QuadrotorMPC):
                                   'ground_target: share of the tilt the circle allows (radius, '
                                   'height, line angle) that the stick reference may use to '
                                   'accelerate and yaw; limits joystick_max_accel'),
+            'manoeuvre_accel': (self.px4_limits['MPC_ACC_HOR_MAX'], 0.5,
+                                self.px4_limits['MPC_ACC_HOR_MAX'],
+                                'ground_target: circle acceleration / braking in manoeuvre stage '
+                                '[m/s^2] (hit point may leave the circle); default and max = PX4 '
+                                'MPC_ACC_HOR_MAX'),
+            'manoeuvre_speed_change': (1.0, 0.1, 20.0,
+                                       'ground_target: commanded change in circle velocity [m/s] '
+                                       'that starts a manoeuvre (smaller = precise stage)'),
+            'manoeuvre_yaw_rate_change': (0.3, 0.05, 5.0,
+                                          'ground_target: commanded change in yaw rate [rad/s] '
+                                          'that starts a manoeuvre'),
             'target_fallback': (2.5, 1.0, 20.0,
                                 'ground_target: if the hit point gets this many radii from the '
                                 'centre, track the level reference position instead (base MPC) '
                                 'until it is back inside the circle'),
+            'drag_coefficient': (0.0, 0.0, 1.0,
+                                 'MPC model: linear horizontal drag [1/s] (rotor drag, from the '
+                                 'Gazebo model: x500 0.12, tricopter_base 0.016; the launch '
+                                 'scripts set it per model)'),
             'max_tilt_deg': (30.0, 5.0, 80.0, 'ground_target: tilt limit [deg] (soft constraint)'),
             'rate_lag_rp': (0.08, 0.02, 0.5,
                             'MPC model: PX4 roll/pitch rate loop time constant [s] '
@@ -167,15 +242,21 @@ class GroundTargetMPC(QuadrotorMPC):
         t = self.tunables
         target = isinstance(self.trajectory, GroundTarget)
         if target:
-            # Fallback with hysteresis: far outside, the constraint's quickest "fix" is to tilt the
-            # line (which flies the vehicle the wrong way), so drop it and fly back first.
-            if not self.fallback and self.hit_ratio > float(t['target_fallback']):
+            # Tracking (constraint off, base MPC on the level reference) during a manoeuvre, or
+            # when the hit point is far outside (fallback). The constraint comes back only once the
+            # hit point is inside the circle: switched on outside it, its quickest "fix" is to tilt
+            # the line, which flies the vehicle the wrong way (the runaway). It also waits for the
+            # vehicle to have caught up with the reference's velocity (e.g. still braking).
+            manoeuvre = self.trajectory.manoeuvre
+            settled = np.linalg.norm(self.vehicle_local_velocity[:2] - ref['v'][0, :2]) < 0.5
+            if not self.fallback and (manoeuvre or self.hit_ratio > float(t['target_fallback'])):
                 self.fallback = True
-                self.get_logger().warn('ground target: hit point far outside the circle, '
-                                       'tracking the reference position until it is back')
-            elif self.fallback and self.hit_ratio < 1.0:
+                self.get_logger().info('ground target: ' + (
+                    'manoeuvre, circle constraint off' if manoeuvre else
+                    'hit point far outside the circle, tracking the reference position'))
+            elif self.fallback and not manoeuvre and settled and self.hit_ratio < 1.0:
                 self.fallback = False
-                self.get_logger().info('ground target: hit point back inside, constraint on')
+                self.get_logger().info('ground target: hit point inside, circle constraint on')
             self.mpc.set_pointing(not self.fallback)
         if target and not self.fallback:
             centres = ((ref['target'] - origin) @ R_ref)[:, :2]  # MPC frame
@@ -183,11 +264,13 @@ class GroundTargetMPC(QuadrotorMPC):
             cos_tilt = math.cos(math.radians(float(t['max_tilt_deg'])))
         else:
             centres, radius = np.zeros((n, 2)), MultirotorPointingMPC.INACTIVE_RADIUS
-            cos_tilt = MultirotorPointingMPC.INACTIVE_COS_TILT
+            # The tilt limit stays on in every ground-target stage (manoeuvres reached 45 deg).
+            cos_tilt = (math.cos(math.radians(float(t['max_tilt_deg']))) if target
+                        else MultirotorPointingMPC.INACTIVE_COS_TILT)
         # Ground z = 0 in the world (PX4's local origin is on the ground in SITL).
         extra = MultirotorPointingMPC.pointing_params(
             n, centres, radius, -origin[2], self.line_angle, cos_tilt,
-            float(t['rate_lag_rp']), float(t['rate_lag_yaw']))
+            float(t['rate_lag_rp']), float(t['rate_lag_yaw']), float(t['drag_coefficient']))
         self.mpc.set_stage_params(self.hover_thrust, d_frame, yref, yref_e, extra)
 
     def publish_extras(self, x_pred, origin, R_ref):
@@ -255,9 +338,11 @@ class GroundTargetMPC(QuadrotorMPC):
         path = marker(2, Marker.LINE_STRIP, (1.0, 0.5, 0.0, 1.0), (0.04, 0.0, 0.0))
         path.points = [_point(p + [0.0, 0.0, 0.01]) for p, h in zip(pred, pred_hits) if h]
 
-        circle = marker(3, Marker.LINE_STRIP, (0.0, 0.8, 1.0, 1.0), (0.05, 0.0, 0.0))
-        arrow = marker(4, Marker.ARROW, (0.0, 0.8, 1.0, 1.0), (0.04, 0.1, 0.15))
-        centre = marker(5, Marker.SPHERE, (0.0, 0.8, 1.0, 1.0), (0.08, 0.08, 0.08))
+        # Cyan: precise stage (constraint on). Orange: manoeuvre / constraint off.
+        rgba = (1.0, 0.55, 0.0, 1.0) if self.fallback else (0.0, 0.8, 1.0, 1.0)
+        circle = marker(3, Marker.LINE_STRIP, rgba, (0.05, 0.0, 0.0))
+        arrow = marker(4, Marker.ARROW, rgba, (0.03, 0.07, 0.1))  # heading (thin)
+        centre = marker(5, Marker.SPHERE, rgba, (0.08, 0.08, 0.08))
         if target is not None:
             c = np.array([target.position[0], target.position[1], 0.02])
             th = np.linspace(0.0, 2.0 * np.pi, 73)
@@ -265,9 +350,19 @@ class GroundTargetMPC(QuadrotorMPC):
             u = np.array([math.cos(target.yaw), math.sin(target.yaw), 0.0])
             arrow.points = [_point(c), _point(c + radius * u)]
             centre.pose.position = _point(c)
+            # Stick input arrow (commanded change of the circle's velocity / yaw rate), scaled so
+            # it reaches the circle's edge where a manoeuvre starts: green inside, red beyond.
+            iv = np.append(target.input_vector, 0.0)
+            beyond = np.linalg.norm(iv) > radius
+            inp = marker(6, Marker.ARROW, (0.9, 0.1, 0.1, 1.0) if beyond else (0.1, 0.8, 0.1, 1.0),
+                         (0.08, 0.18, 0.25))
+            inp.points = [_point(c + [0.0, 0.0, 0.03]), _point(c + iv + [0.0, 0.0, 0.03])]
+            if np.linalg.norm(iv) < 0.02:
+                inp.action = Marker.DELETE
         else:
             for m in (circle, arrow, centre):
                 m.action = Marker.DELETE
+            marker(6, Marker.ARROW, (0.0, 0.0, 0.0, 0.0), (0.1, 0.1, 0.1)).action = Marker.DELETE
         self.ground_target_pub.publish(MarkerArray(markers=markers))
 
     def log_target_stats(self):

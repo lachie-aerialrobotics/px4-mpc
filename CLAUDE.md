@@ -430,3 +430,37 @@ Results:
   - Braking uses the same limit, so it needs about 35 m (7 s) to stop from 10 m/s.
 - `/px4_mpc/target_track`: the circle centre's ground track (nav_msgs/Path, 10 Hz, last 1000
   points), drawn in RViz as "Circle track".
+
+### Two-stage ground target (2026-12-10; previous controller tagged `ground-target-v1`)
+- **Stages** (`GroundTarget.update`, mode switching in `mpc_ground_target.set_mpc_params`):
+  - **Precise:** geometry-limited acceleration and yaw acceleration, leash at most the radius,
+    circle constraint on.
+  - **Manoeuvre:** entered when the commanded velocity differs from the circle's by more than
+    `manoeuvre_speed_change` (1 m/s), or the yaw rate by more than `manoeuvre_yaw_rate_change`
+    (0.3 rad/s). Releasing the sticks at speed counts. The circle then accelerates and brakes at
+    `manoeuvre_accel` (default PX4 `MPC_ACC_HOR_MAX`, 5) with yaw-rate steps, and the MPC tracks
+    the level reference with the constraint off. The tilt limit stays on in every stage.
+  - **Back to precise** needs all of: the commanded change below 1/5 of the thresholds, the
+    vehicle's velocity within 0.5 m/s of the reference, and the hit point inside the circle.
+- **Leash:** `StickCarrot.LEASH_STOPS = False` for `GroundTarget`. It holds position and keeps
+  velocity; zeroing velocity looked like a big stick change and made the stages flip during
+  cruise.
+- **Drag:** linear horizontal drag in the pointing model (`drag_coefficient`). It's set per model
+  by `sim_models.sh sim_model_mpc_args`: x500 0.12, tricopter 0.016, from rotorDragCoefficient,
+  rotor speed and mass. Without it, the disturbance estimate absorbed about 1.2 m/s² of drag at
+  10 m/s and kept pushing after stopping. That led to a crash: the solver's commands flipped
+  between opposite limits every step, then turned non-finite, which PX4 executed as full-rate
+  commands with zero thrust.
+- **Guarded solve** (`solve_mpc`): a solver error, a non-finite result, or 4 consecutive sign
+  flips at the rate limit switch to tracking mode and reset the solver. If that fails too, it
+  sends hover thrust with levelling rates. Never sends non-finite commands.
+- **RViz:**
+  - Stick-input arrow at the centre: the commanded velocity change, scaled so the circle's edge
+    is the manoeuvre threshold. Green inside, red beyond.
+  - The circle is cyan in the precise stage and orange in manoeuvre or tracking.
+- **Results** (x500 at 2x):
+  - Full stick to 10 m/s: t90 1.95 s (was 6.1), stop in about 11 m (was 35).
+  - Small corrections (0.8 m/s): stay precise, hit point within 0.1 r.
+  - Aggressive script: PASS, but tilt reached 51° (p95 32°): the 30° limit is soft.
+  - Base regression: PASS. W5 D2 overshoot 0.36–0.45 m, the same on the `base-mpc` tag code,
+    so that's the base MPC, not these changes.
