@@ -69,7 +69,7 @@ class MultirotorRateMPC():
         self.Tf = 1.0
         self.N = 50
 
-        self.x0 = np.array([0.01, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        self.x0 = self.initial_state()
 
         self.weights = dict(self.DEFAULT_WEIGHTS)
 
@@ -169,6 +169,10 @@ class MultirotorRateMPC():
     # --- Extension hooks (a subclass adds cost terms / constraints / parameters through these;
     # --- the defaults are exactly the base MPC) ---------------------------------------------
     json_file = 'acados_ocp.json'
+
+    def initial_state(self):
+        """State the solver is generated with (overwritten by every solve)."""
+        return np.array([0.01, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0])
 
     def init_params(self, params):
         """Fill extra (subclass) entries of the default parameter vector."""

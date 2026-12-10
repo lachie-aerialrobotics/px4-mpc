@@ -262,13 +262,43 @@ class GroundTarget(StickCarrot):
         centre = position[:2] + L * np.array([math.cos(yaw), math.sin(yaw)])
         return cls(centre, position[2], yaw, t, angle)
 
+    G = 9.81
+
+    def limits(self, height, radius, tilt_share):
+        """(max acceleration [m/s^2], max yaw acceleration [rad/s^2]) the circle allows.
+
+        Tilting by theta moves the hit point by about h theta / sin^2(angle), so keeping it in a
+        circle of radius r allows theta ~ r sin^2(angle) / h: 17 deg at 3 m for r = 1 m and 70 deg,
+        6 deg at 8 m. tilt_share of that is given to acceleration (the rest is margin for
+        tracking errors); acceleration a needs tilt atan(a / g). Yaw swings the vehicle round the
+        centre at radius L = h / tan(angle), so yaw acceleration is limited to that divided by L.
+        """
+        h = max(height, 0.5)
+        theta = tilt_share * radius * math.sin(self.angle) ** 2 / h
+        a_max = self.G * math.tan(min(theta, math.radians(45.0)))
+        L = max(h / math.tan(self.angle), 0.3)
+        return a_max, a_max / L
+
     def update(self, t, sticks, cfg, vehicle_position, vehicle_velocity):
+        """As StickCarrot.update, with cfg also holding target_radius and tilt_share: the
+        acceleration and yaw acceleration are limited to what the circle allows (limits()), and
+        the leash to the radius."""
+        dt = max(0.0, min(float(t) - self.t, 0.5))
+        a_max, yaw_acc_max = self.limits(self.position[2], cfg['target_radius'], cfg['tilt_share'])
+        cfg = dict(cfg)
+        cfg['max_accel'] = min(cfg['max_accel'], a_max) if cfg['max_accel'] > 0.0 else a_max
+        cfg['leash'] = min(cfg['leash'], cfg['target_radius'])
         # The carrot is compared with (leash) and reset to (brake on release) where a level
         # vehicle at the vehicle's position and the circle's heading would point.
         L = max(vehicle_position[2], 0.0) / math.tan(self.angle)
         pointed = np.array(vehicle_position, dtype=float)
         pointed[:2] += L * np.array([math.cos(self.yaw), math.sin(self.yaw)])
+        yaw0, rate0 = self.yaw, self.yaw_rate
         super().update(t, sticks, cfg, pointed, vehicle_velocity)
+        # Redo the yaw step with the yaw rate acceleration-limited.
+        step = yaw_acc_max * dt
+        self.yaw_rate = rate0 + max(-step, min(step, self.yaw_rate - rate0))
+        self.yaw = yaw0 + self.yaw_rate * dt
 
     def sample(self, t):
         s = super().sample(t)

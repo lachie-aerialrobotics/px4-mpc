@@ -526,6 +526,7 @@ class QuadrotorMPC(Node):
                    'max_yaw_rate': t['joystick_max_yaw_rate'], 'deadband': t['joystick_deadband'],
                    'max_accel': t['joystick_max_accel'],
                    'leash': t['joystick_leash'], 'min_altitude': t['joystick_min_altitude']}
+            cfg = self.carrot_config(cfg)
             self.trajectory.update(now, self.current_sticks(now), cfg, self.vehicle_local_position,
                                    self.vehicle_local_velocity)
         N, dt = self.mpc.N, self.mpc.Tf / self.mpc.N
@@ -546,7 +547,7 @@ class QuadrotorMPC(Node):
         if attitude[0] < 0.0:
             attitude = -attitude  # same rotation; keep qw >= 0 so the cost takes the short way round
 
-        x0 = np.concatenate([error_position, velocity, attitude]).reshape(10, 1)
+        x0 = self.augment_state(np.concatenate([error_position, velocity, attitude])).reshape(-1, 1)
 
         # Model parameters: hover thrust, and the disturbance rotated into the MPC frame.
         self.update_disturbance()
@@ -622,6 +623,15 @@ class QuadrotorMPC(Node):
         """(floats, others) to declare besides the base tunables; same formats as in
         declare_tunables. Called before the controller exists."""
         return {}, {}
+
+    def carrot_config(self, cfg):
+        """The stick reference's settings (a subclass's trajectory may need more)."""
+        return cfg
+
+    def augment_state(self, x0):
+        """The solver's initial state from the base 10 ([position error, velocity, attitude] in
+        the MPC frame); a model with more states appends them here."""
+        return x0
 
     def set_mpc_params(self, ref, origin, R_ref, d_frame, yref, yref_e):
         """Set the solver's stage parameters (ref: the sampled trajectory; origin, R_ref: the MPC

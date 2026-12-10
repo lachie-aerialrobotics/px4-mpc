@@ -14,8 +14,13 @@ RViz (/px4_mpc/ground_target, MarkerArray): the line from the vehicle and its hi
 inside the circle, red outside), the circle and its heading arrow, and the predicted hit points
 over the MPC horizon (orange).
 
-In the other modes (hover / circle / joystick) the controller is the base MPC (constraint off); the
-line and hit point are still drawn.
+The ground-target reference is limited to what the circle allows (GroundTarget.limits: acceleration
+and yaw acceleration from the tilt the radius permits at the current height), the leash to the
+radius, and if the hit point still ends up target_fallback radii out the MPC tracks the reference
+position (constraint off) until it is back inside.
+
+In the other modes (hover / circle / joystick) the constraint is off: the base cost on a model with
+rate-loop lag. The line and hit point are still drawn.
 """
 
 import math
@@ -29,6 +34,8 @@ from px4_mpc.mpc_quadrotor import (QuadrotorMPC, quaternion_multiply, quaternion
 from px4_mpc.models.multirotor_pointing_model import MultirotorPointingModel
 from px4_mpc.controllers.multirotor_pointing_mpc import MultirotorPointingMPC
 from px4_mpc.trajectories import GroundTarget
+from px4_msgs.msg import VehicleOdometry
+from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy
 
 
 def line_ground_points(positions, quaternions, angle, ground_z=0.0, max_length=20.0):
@@ -55,15 +62,36 @@ class GroundTargetMPC(QuadrotorMPC):
     MPC_CLASS = MultirotorPointingMPC
     TRAJECTORIES = QuadrotorMPC.TRAJECTORIES + ('ground_target',)
     WEIGHT_RANGES = dict(QuadrotorMPC.WEIGHT_RANGES, pointing=(0.0, 1000.0),
-                         pointing_terminal=(0.0, 10000.0), circle_slack=(0.0, 10000.0))
+                         pointing_terminal=(0.0, 10000.0), circle_slack=(0.0, 10000.0),
+                         anchor=(0.0, 100.0), anchor_terminal=(0.0, 3000.0))
 
     def __init__(self):
         self.ground_target_pub = None
         self.target_stats = []  # (distance from centre / radius) of the measured hit point
         self.last_target_log = 0.0
         self.extras_count = 0
+        self.body_rates = np.zeros(3)  # FLU [rad/s], from PX4's odometry
+        self.hit_ratio = 0.0           # measured hit point's distance from the centre / radius
+        self.fallback = False
         super().__init__()
         self.ground_target_pub = self.create_publisher(MarkerArray, '/px4_mpc/ground_target', 10)
+        qos = QoSProfile(reliability=QoSReliabilityPolicy.RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+                         durability=QoSDurabilityPolicy.RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+                         history=QoSHistoryPolicy.RMW_QOS_POLICY_HISTORY_KEEP_LAST, depth=1)
+        self.create_subscription(VehicleOdometry, '/fmu/out/vehicle_odometry', self.odometry_callback, qos)
+
+    def odometry_callback(self, msg):
+        w = msg.angular_velocity  # body FRD
+        if np.all(np.isfinite(w)):
+            self.body_rates[:] = (w[0], -w[1], -w[2])
+
+    def carrot_config(self, cfg):
+        return dict(cfg, target_radius=float(self.tunables['target_radius']),
+                    tilt_share=float(self.tunables['target_tilt_share']))
+
+    def augment_state(self, x0):
+        # The model's rate states start from the measured body rates.
+        return np.concatenate([x0, self.body_rates])
 
     def extra_tunables(self):
         floats = {
@@ -72,6 +100,21 @@ class GroundTargetMPC(QuadrotorMPC):
                               'stay inside'),
             'line_angle_deg': (70.0, 20.0, 89.0,
                                'ground_target: line angle below the body x axis [deg]'),
+            'target_tilt_share': (0.5, 0.05, 1.0,
+                                  'ground_target: share of the tilt the circle allows (radius, '
+                                  'height, line angle) that the stick reference may use to '
+                                  'accelerate and yaw; limits joystick_max_accel'),
+            'target_fallback': (2.5, 1.0, 20.0,
+                                'ground_target: if the hit point gets this many radii from the '
+                                'centre, track the level reference position instead (base MPC) '
+                                'until it is back inside the circle'),
+            'max_tilt_deg': (30.0, 5.0, 80.0, 'ground_target: tilt limit [deg] (soft constraint)'),
+            'rate_lag_rp': (0.08, 0.02, 0.5,
+                            'MPC model: PX4 roll/pitch rate loop time constant [s] '
+                            '(fitted from SITL logs: x500 0.07, tricopter 0.085)'),
+            'rate_lag_yaw': (0.5, 0.02, 2.0,
+                             'MPC model: PX4 yaw rate loop time constant [s] (SITL logs: '
+                             '0.5 tricopter, 0.8 x500, poor first-order fits)'),
         }
         return floats, {}
 
@@ -99,6 +142,7 @@ class GroundTargetMPC(QuadrotorMPC):
                 self.trajectory = GroundTarget.from_vehicle_reference(
                     np.array(start_p, dtype=float), start_yaw, now, self.line_angle)
                 self.throttle_centred = False
+                self.fallback = False
                 self.get_logger().info('ground_target mode: throttle is ignored until the stick '
                                        'is centred')
         else:
@@ -107,13 +151,30 @@ class GroundTargetMPC(QuadrotorMPC):
 
     def set_mpc_params(self, ref, origin, R_ref, d_frame, yref, yref_e):
         n = self.mpc.N + 1
-        if isinstance(self.trajectory, GroundTarget):
+        t = self.tunables
+        target = isinstance(self.trajectory, GroundTarget)
+        if target:
+            # Fallback with hysteresis: far outside, the constraint's quickest "fix" is to tilt the
+            # line (which flies the vehicle the wrong way), so drop it and fly back first.
+            if not self.fallback and self.hit_ratio > float(t['target_fallback']):
+                self.fallback = True
+                self.get_logger().warn('ground target: hit point far outside the circle, '
+                                       'tracking the reference position until it is back')
+            elif self.fallback and self.hit_ratio < 1.0:
+                self.fallback = False
+                self.get_logger().info('ground target: hit point back inside, constraint on')
+            self.mpc.set_pointing(not self.fallback)
+        if target and not self.fallback:
             centres = ((ref['target'] - origin) @ R_ref)[:, :2]  # MPC frame
-            radius = float(self.tunables['target_radius'])
+            radius = float(t['target_radius'])
+            cos_tilt = math.cos(math.radians(float(t['max_tilt_deg'])))
         else:
             centres, radius = np.zeros((n, 2)), MultirotorPointingMPC.INACTIVE_RADIUS
+            cos_tilt = MultirotorPointingMPC.INACTIVE_COS_TILT
         # Ground z = 0 in the world (PX4's local origin is on the ground in SITL).
-        extra = MultirotorPointingMPC.pointing_params(n, centres, radius, -origin[2], self.line_angle)
+        extra = MultirotorPointingMPC.pointing_params(
+            n, centres, radius, -origin[2], self.line_angle, cos_tilt,
+            float(t['rate_lag_rp']), float(t['rate_lag_yaw']))
         self.mpc.set_stage_params(self.hover_thrust, d_frame, yref, yref_e, extra)
 
     def publish_extras(self, x_pred, origin, R_ref):
@@ -128,6 +189,7 @@ class GroundTargetMPC(QuadrotorMPC):
         if target is not None:
             dist = np.linalg.norm(hit[:2] - target.position[:2]) if hits else np.inf
             inside = dist <= radius
+            self.hit_ratio = dist / radius
             if not self.landed:
                 self.target_stats.append(dist / radius)
         self.log_target_stats()

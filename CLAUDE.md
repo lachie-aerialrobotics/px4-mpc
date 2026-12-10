@@ -380,3 +380,41 @@ First run (tricopter, 2x, stick steps at 2 m/s and 3 m/s^2, radius 1 m):
 - Briefly outside, up to 1.2 r, about 7% of the time when the sticks first move. The soft
   constraint gives way while the attitude lags.
 - Loop 3.5 ms.
+
+### Wobble / runaway fix (2026-12-10)
+In a live x500 flight the vehicle wobbled at 8 m, with every rate command saturated and yaw swinging
+±40°. It then flipped and flew about 120 m away. Causes, from the ulog and solver experiments:
+
+1. **Unreachable references.** Tilting by θ moves the hit point by h θ / sin²(angle), so a 1 m circle
+   allows about 17° of tilt at 3 m but only about 6° at 8 m. The stick reference still asked for
+   3 m/s² (17°) and instant yaw-rate steps.
+2. **Tilting the line is a "cheat".** When the circle is out of reach, the cheapest way to reduce the
+   violation within 1 s is to pitch the line: nose-up flings the hit point forward while flying the
+   vehicle backwards. This is positive feedback, and in a standalone solve it happens even with every
+   pointing cost at zero.
+3. **Unmodelled rate-loop lag.** The MPC assumed instant rates and used attitude, including yaw, as
+   a fast actuator. The x500's yaw loop lags about 0.5–0.8 s.
+4. **No horizontal anchor.** The horizontal position weight was zero, so nothing held the vehicle.
+
+Fixes, all in the extension (the base is unchanged apart from three new hooks: `initial_state`,
+`augment_state` and `carrot_config`):
+- The model has rate states with a first-order lag, x of 13 states. The node feeds measured rates from
+  `vehicle_odometry`. Fitted from SITL logs: roll/pitch 0.06–0.09 s; yaw about 0.5 s on the tricopter
+  and 0.8 s on the x500, both poor first-order fits. Sliders: `rate_lag_rp` 0.08, `rate_lag_yaw` 0.5.
+- `GroundTarget.limits`:
+  - Acceleration is limited to g tan(`target_tilt_share` · θ_allowed).
+  - Yaw acceleration is limited to that divided by L.
+  - The leash is at most the radius.
+- Soft tilt limit (`max_tilt_deg` 30) and a soft constraint that the line keeps pointing down.
+- Terminal tilt weight (`tilt_terminal`) and a horizontal anchor (`anchor` / `anchor_terminal`).
+- Fallback: beyond `target_fallback` (2.5) radii the node turns the constraint off (base tracking).
+  It turns it back on once the hit point is inside the circle.
+
+Results:
+- Aggressive stick script (`--test-arg --stick-script`: climb to 8 m, reversals, yaw), x500 at 2x:
+  | Version | Result |
+  |---|---|
+  | Previous | FAIL: flipped (tilt 179°), hit the ground, 64 m away |
+  | New | PASS: hit point inside 100% after takeoff, tilt ≤ 6°, rms rates 0.1 rad/s |
+- Stick steps at 3 m: hit point inside 100% of the time, t90 1.4 s (slower, limited by the geometry).
+- Loop 4.3 ms.

@@ -215,6 +215,41 @@ def write_csv(node, args):
             w.writerows(rows)
 
 
+# Aggressive stick sequence (pitch, roll, throttle, yaw in -1..1; seconds): climb to ~8 m, then
+# fast reversals and yaw, as in the flight where the ground-target MPC ran away (2026-12-10).
+AGGRESSIVE = [((0, 0, 1, 0), 5.0), ((0, 0, 0, 0), 2.0),
+              ((1, 0, 0, 0), 2.0), ((-1, 0, 0, 0), 2.0), ((0, 1, 0, 0), 1.5), ((0, -1, 0, 0), 1.5),
+              ((1, 0, 0, 1), 2.0), ((0, 0, 0, 0), 3.0),
+              ((1, 1, 0, 1), 3.0), ((-1, -1, 0, -1), 3.0), ((0, 0, 0, 0), 5.0)]
+
+
+def stick_script(node, args, sticks, fly, stop, th):
+    """Fly AGGRESSIVE; FAIL if the vehicle runs away (> 30 m from start) or drops below 1 m."""
+    try:
+        fly(6.0)
+        p0 = node.samples[-1][1:]
+        t0 = node.now()
+        for (pitch, roll, thr, yaw), dur in AGGRESSIVE:
+            sticks[:] = [int(1000 * pitch), int(1000 * roll), int(500 + 500 * thr), int(1000 * yaw)]
+            fly(dur)
+        sticks[:] = [0, 0, 500, 0]
+    except RuntimeError as e:
+        print(f"ERROR: {e}")
+        return 2
+    finally:
+        stop.set()
+        th.join(timeout=1.0)
+    flown = [s for s in node.samples if s[0] >= t0]
+    far = max(math.dist(s[1:3], p0[0:2]) for s in flown)
+    low = min(s[3] for s in flown[int(len(flown) * 0.2):])  # after the climb has started
+    top = max(s[3] for s in flown)
+    ok = far < 30.0 and low > 1.0
+    print(f"\nstick script (aggressive, {sum(d for _, d in AGGRESSIVE):g} s): max distance from start "
+          f"{far:.1f} m, altitude {low:.1f}..{top:.1f} m")
+    print("RESULT: " + ("PASS" if ok else "FAIL (ran away or dropped)"))
+    return 0 if ok else 1
+
+
 def joystick_test(node, args, wall):
     """Stick steps via MAVLink MANUAL_CONTROL; see the module docstring."""
     from pymavlink import mavutil
@@ -245,6 +280,8 @@ def joystick_test(node, args, wall):
              ("right (roll)", [0, 1000, 500, 0], (0, -1, 0), max_speed),
              ("climb (throttle)", [0, 0, 1000, 0], (0, 0, 1), max_climb)]
     results = []
+    if args.stick_script:
+        return stick_script(node, args, sticks, fly, stop, th)
     try:
         fly(6.0)  # take off and settle with centred sticks (also releases the throttle gate)
         for label, st, axis, vcmd in steps:
@@ -386,6 +423,8 @@ def main():
     ap.add_argument("--csv", help="write the full trajectory to this CSV file")
     ap.add_argument("--arm-timeout", type=float, default=240.0, help="wall seconds to wait for arming")
     ap.add_argument("--trajectory", choices=["steps", "circle", "joystick"], default="steps")
+    ap.add_argument("--stick-script", action="store_true",
+                    help="joystick: fly the AGGRESSIVE stick sequence instead of the steps")
     ap.add_argument("--stick-time", type=float, default=3.0, help="joystick: seconds of full stick")
     ap.add_argument("--release-time", type=float, default=6.0, help="joystick: seconds after release")
     ap.add_argument("--joy-speed", type=float, default=2.0, help="joystick: MPC joystick_max_speed")
