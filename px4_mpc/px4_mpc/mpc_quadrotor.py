@@ -130,19 +130,21 @@ class QuadrotorMPC(Node):
         self.setpoint_position = np.array([0.0, 0.0, 3.0])
 
     def vehicle_attitude_callback(self, msg):
-        # TODO: handle NED->ENU transformation 
-        self.vehicle_attitude[0] = msg.q[0]
-        self.vehicle_attitude[1] = msg.q[1]
-        self.vehicle_attitude[2] = -msg.q[2]
-        self.vehicle_attitude[3] = -msg.q[3]
+        # PX4 attitude (world NED, body FRD) -> world ENU, body FLU, as (qw, qx, qy, qz).
+        # Same conversion as px4_offboard's visualizer, so RViz shows the MPC and the vehicle
+        # in the same frame. This is q_z(+90deg) * (qw, qx, -qy, -qz): only the world frame
+        # rotates, the body frame (and so the rate commands below) is unchanged.
+        q = msg.q
+        q_enu = np.array([q[0] + q[3], q[1] + q[2], q[1] - q[2], q[0] - q[3]])
+        self.vehicle_attitude[:] = q_enu / np.linalg.norm(q_enu)
 
     def vehicle_local_position_callback(self, msg):
-        # TODO: handle NED->ENU transformation 
-        self.vehicle_local_position[0] = msg.x
-        self.vehicle_local_position[1] = -msg.y
+        # PX4 local position NED -> ENU (x=east, y=north, z=up), matching RViz and the visualizer.
+        self.vehicle_local_position[0] = msg.y
+        self.vehicle_local_position[1] = msg.x
         self.vehicle_local_position[2] = -msg.z
-        self.vehicle_local_velocity[0] = msg.vx
-        self.vehicle_local_velocity[1] = -msg.vy
+        self.vehicle_local_velocity[0] = msg.vy
+        self.vehicle_local_velocity[1] = msg.vx
         self.vehicle_local_velocity[2] = -msg.vz
 
     def vehicle_status_callback(self, msg):
