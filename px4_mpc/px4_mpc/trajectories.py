@@ -115,28 +115,36 @@ class StickCarrot:
     """Joystick reference, like PX4's Position mode: the sticks command a velocity (in the heading
     frame) and a yaw rate, which move a setpoint (the "carrot"); centred sticks hold it.
 
-    The MPC sees the carrot moving at the commanded velocity over its horizon, so it plans
-    ahead along the stick input. update() integrates the carrot each control step.
     Sticks (PX4 manual_control_setpoint, [-1, 1]): pitch + forward, roll + right,
     throttle + up (centred = hold altitude), yaw + clockwise.
+
+    With max_accel > 0 the carrot's velocity moves toward the stick's target velocity at most at
+    max_accel (horizontal and vertical separately), and sample() gives the MPC that acceleration
+    over its horizon, so the attitude/thrust feedforward acts from the first step. When the sticks
+    are released (target goes to zero) the carrot restarts from the vehicle's own position and
+    velocity and brakes from there, so the reference stops where the vehicle actually can stop
+    instead of where the carrot happened to be. max_accel = 0: velocity steps, no braking reset.
     """
 
     def __init__(self, position, yaw, t):
         self.position = np.array(position, dtype=float)
         self.yaw = float(yaw)
         self.t = float(t)
-        self.velocity = np.zeros(3)
+        self.velocity = np.zeros(3)      # reference velocity (a state when acceleration-limited)
+        self.target = np.zeros(3)        # stick target velocity
+        self.max_accel = 0.0
         self.yaw_rate = 0.0
         self.min_altitude = -np.inf
 
-    def update(self, t, sticks, cfg, vehicle_position):
+    def update(self, t, sticks, cfg, vehicle_position, vehicle_velocity):
         """Advance to time t. sticks = (roll, pitch, yaw, throttle) or None (no input: hold).
 
-        cfg: max_speed, max_climb, max_yaw_rate, deadband, leash, min_altitude.
+        cfg: max_speed, max_climb, max_yaw_rate, max_accel, deadband, leash, min_altitude.
         """
         dt = max(0.0, min(float(t) - self.t, 0.5))
-        self.min_altitude = cfg['min_altitude']
         self.t = float(t)
+        self.min_altitude = cfg['min_altitude']
+        self.max_accel = cfg['max_accel']
         if sticks is None:
             roll = pitch = yaw = thr = 0.0
         else:
@@ -147,30 +155,77 @@ class StickCarrot:
         n = np.linalg.norm(horizontal)
         if n > 1.0:
             horizontal /= n  # diagonal stick: no faster than max_speed
-        self.velocity = cfg['max_speed'] * horizontal + np.array([0.0, 0.0, cfg['max_climb'] * thr])
+        target = cfg['max_speed'] * horizontal + np.array([0.0, 0.0, cfg['max_climb'] * thr])
         self.yaw_rate = -cfg['max_yaw_rate'] * yaw  # ENU yaw is counter-clockwise positive
+
+        if self.max_accel > 0.0:
+            # Release (horizontal / vertical separately): brake from the vehicle's actual state.
+            if np.linalg.norm(self.target[:2]) > 0.0 and np.linalg.norm(target[:2]) == 0.0:
+                self.position[:2] = vehicle_position[:2]
+                self.velocity[:2] = vehicle_velocity[:2]
+            if self.target[2] != 0.0 and target[2] == 0.0:
+                self.position[2] = vehicle_position[2]
+                self.velocity[2] = vehicle_velocity[2]
+        self.target = target
+
+        old_velocity = self.velocity.copy()
+        self.velocity = self._approach(self.velocity, target, dt)
+        step = 0.5 * (old_velocity + self.velocity) * dt
 
         # Leash: the sticks can't push the carrot further than `leash` from the vehicle (if the
         # vehicle can't keep up, the carrot waits). Only stick motion is limited: a marker drag
         # (/set_pose) can still put the carrot anywhere.
         old_dist = np.linalg.norm(self.position - vehicle_position)
-        new_position = self.position + self.velocity * dt
+        new_position = self.position + step
         new_dist = np.linalg.norm(new_position - vehicle_position)
         if new_dist <= max(cfg['leash'], old_dist):
             self.position = new_position
         else:
             self.velocity = np.zeros(3)  # waiting for the vehicle
         self.yaw += self.yaw_rate * dt
-        if self.position[2] < cfg['min_altitude']:
-            self.position[2] = cfg['min_altitude']
+        if self.position[2] < self.min_altitude:
+            self.position[2] = self.min_altitude
             self.velocity[2] = max(self.velocity[2], 0.0)
 
+    def _approach(self, v, target, dt):
+        """Velocity after dt moving toward target at max_accel (horizontal, vertical separately)."""
+        if self.max_accel <= 0.0:
+            return target.copy()
+        v = v.copy()
+        for idx in (slice(0, 2), slice(2, 3)):
+            d = target[idx] - v[idx]
+            n = np.linalg.norm(d)
+            if n <= self.max_accel * dt:
+                v[idx] = target[idx]
+            else:
+                v[idx] += d * (self.max_accel * dt / n)
+        return v
+
     def sample(self, t):
-        tau = np.asarray(t, dtype=float) - self.t
-        p = self.position + tau[:, None] * self.velocity
+        """Reference over the horizon: constant acceleration toward the target velocity until it
+        is reached (per axis group), then constant velocity."""
+        tau = np.maximum(np.asarray(t, dtype=float) - self.t, 0.0)
+        n = len(tau)
+        p = np.tile(self.position, (n, 1))
+        v = np.zeros((n, 3))
+        a = np.zeros((n, 3))
+        for idx in (slice(0, 2), slice(2, 3)):
+            v0, vt = self.velocity[idx], self.target[idx]
+            d = vt - v0
+            dn = np.linalg.norm(d)
+            if self.max_accel <= 0.0 or dn < 1e-9:
+                v[:, idx] = v0
+                p[:, idx] += tau[:, None] * v0
+                continue
+            acc = d / dn * self.max_accel
+            t_r = dn / self.max_accel
+            tc = np.minimum(tau, t_r)[:, None]
+            v[:, idx] = v0 + acc * tc
+            p[:, idx] += v0 * tc + 0.5 * acc * tc ** 2 + (tau[:, None] - tc) * vt
+            a[:, idx] = np.where((tau < t_r)[:, None], acc, 0.0)
         p[:, 2] = np.maximum(p[:, 2], self.min_altitude)
-        return {'p': p, 'v': np.tile(self.velocity, (len(tau), 1)), 'a': np.zeros((len(tau), 3)),
-                'yaw': self.yaw + self.yaw_rate * tau, 'yaw_rate': np.full(len(tau), self.yaw_rate)}
+        return {'p': p, 'v': v, 'a': a,
+                'yaw': self.yaw + self.yaw_rate * tau, 'yaw_rate': np.full(n, self.yaw_rate)}
 
 
 def _deadband(x, db):

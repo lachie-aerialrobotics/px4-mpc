@@ -184,6 +184,7 @@ class QuadrotorMPC(Node):
         # Disturbance estimate: constant acceleration (ENU world, m/s^2) the model is missing.
         self.disturbance = np.zeros(3)
         self.last_thrust = None    # normalised thrust of the last command sent (model's view)
+        self.last_tilt_rate = 0.0  # |commanded roll/pitch rate| of the last command [rad/s]
         self.last_update_time = None
         self.last_status_log = 0.0
         self.loop_times = []
@@ -226,7 +227,7 @@ class QuadrotorMPC(Node):
 
         # name: (default, min, max, description)
         floats = {
-            'max_rate': (0.5, 0.05, rate_max,
+            'max_rate': (self.model.max_rate, 0.05, rate_max,
                          'roll/pitch rate limit [rad/s]; max = PX4 MC_ROLL/PITCHRATE_MAX'),
             'max_yaw_rate': (1.0, 0.05, yaw_rate_max, 'yaw rate limit [rad/s]; max = PX4 MC_YAWRATE_MAX'),
             'thrust_min': (thr_min, thr_min, thr_max, 'normalised thrust lower bound; range = PX4 MPC_THR_MIN..MAX'),
@@ -237,12 +238,19 @@ class QuadrotorMPC(Node):
             'disturbance_time_constant': (1.0, 0.0, 5.0,
                                           'disturbance estimate low-pass [s]; 0 disables (d reset to 0)'),
             'disturbance_max': (3.0, 0.0, 9.81, 'clamp on each disturbance component [m/s^2]'),
+            'disturbance_freeze_rate': (0.1, 0.0, 5.0,
+                                        'hold the disturbance estimate while the commanded roll/pitch '
+                                        'rate exceeds this [rad/s] (manoeuvres: the model\'s instant-'
+                                        'rate assumption is wrong then); 5 = never hold'),
             'thrust_scale': (1.0, 0.5, 1.5, 'TESTING ONLY: scales the thrust actually sent (hidden mismatch)'),
             'circle_radius': (2.0, 0.2, 20.0, 'circle trajectory radius [m], about the marker'),
             'circle_speed': (1.0, 0.0, 5.0, 'circle trajectory speed [m/s]'),
             'joystick_max_speed': (2.0, 0.1, 10.0, 'joystick: horizontal speed at full stick [m/s]'),
             'joystick_max_climb': (1.0, 0.1, 5.0, 'joystick: climb/descent rate at full stick [m/s]'),
             'joystick_max_yaw_rate': (0.8, 0.05, yaw_rate_max, 'joystick: yaw rate at full stick [rad/s]'),
+            'joystick_max_accel': (3.0, 0.0, 10.0,
+                                   'joystick: reference acceleration limit [m/s^2] (with accel '
+                                   'feedforward and braking from the vehicle on release); 0 = off'),
             'joystick_deadband': (0.1, 0.0, 0.5, 'joystick: stick deadband (fraction of full deflection)'),
             'joystick_leash': (2.0, 0.2, 20.0,
                                'joystick: max distance of the setpoint from the vehicle [m]'),
@@ -415,6 +423,8 @@ class QuadrotorMPC(Node):
         if (self.disturbance_tau <= 0.0 or self.last_thrust is None or dt is None
                 or self.nav_state != VehicleStatus.NAVIGATION_STATE_OFFBOARD or not 0.0 < dt < 0.5):
             return
+        if self.last_tilt_rate > self.tunables['disturbance_freeze_rate']:
+            return  # manoeuvring: the residual is mostly rate-tracking lag, not a disturbance
 
         R = quaternion_to_rotation(self.vehicle_attitude)
         thrust_accel = self.last_thrust * self.model.g / self.hover_thrust
@@ -505,8 +515,10 @@ class QuadrotorMPC(Node):
             t = self.tunables
             cfg = {'max_speed': t['joystick_max_speed'], 'max_climb': t['joystick_max_climb'],
                    'max_yaw_rate': t['joystick_max_yaw_rate'], 'deadband': t['joystick_deadband'],
+                   'max_accel': t['joystick_max_accel'],
                    'leash': t['joystick_leash'], 'min_altitude': t['joystick_min_altitude']}
-            self.trajectory.update(now, self.current_sticks(now), cfg, self.vehicle_local_position)
+            self.trajectory.update(now, self.current_sticks(now), cfg, self.vehicle_local_position,
+                                   self.vehicle_local_velocity)
         N, dt = self.mpc.N, self.mpc.Tf / self.mpc.N
         ref = self.trajectory.sample(now + dt * np.arange(N + 1))
 
@@ -584,6 +596,7 @@ class QuadrotorMPC(Node):
 
         if self.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
             self.last_thrust = float(thrust_rates[0])
+            self.last_tilt_rate = float(np.hypot(thrust_rates[1], thrust_rates[2]))
             setpoint_msg = VehicleRatesSetpoint()
             setpoint_msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
             setpoint_msg.roll = float(thrust_rates[1])

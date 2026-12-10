@@ -45,7 +45,9 @@ class MultirotorRateModel():
         self.g = 9.81
         self.hover_thrust = 0.73  # nominal, measured on the gz x500 in SITL
         self.max_thrust = 1.0
-        self.max_rate = 0.5
+        # Roll/pitch rate limit [rad/s]. Was 0.5; 1.5 (with rate weight 50) measured 2026-12-10:
+        # joystick stop overshoot 1.1 m -> 0.1 m, setpoint steps unchanged or better.
+        self.max_rate = 1.5
         # Yaw has its own limit: max_rate / 2 (the old bound) is 14 deg/s, i.e. >12 s for a 180 deg
         # turn. 1 rad/s = 57 deg/s, well inside PX4's own multicopter yaw-rate limits.
         self.max_yaw_rate = 1.0

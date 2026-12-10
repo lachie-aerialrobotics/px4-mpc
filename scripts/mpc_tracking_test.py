@@ -8,6 +8,15 @@ UXRCE_DDS_SYNCT=0 are PX4's own clock, i.e. Gazebo sim time (at any --speed).
 Exit code: 0 if every step ends within --tol metres and --yaw-tol degrees of its setpoint,
 1 otherwise, 2 on setup errors.
 
+--trajectory joystick: the MPC must run with trajectory:=joystick. After takeoff, sends stick
+steps to PX4 as MAVLink MANUAL_CONTROL (as QGC would; pymavlink on PX4's offboard link, udp
+14540): full forward, full right, full climb, each held --stick-time s then released for
+--release-time s. Reports per step: time to 90% of the commanded speed, cross-axis drift while
+moving, distance travelled after release, overshoot (travel back after stopping), and drift in
+the last 2 s of the release. Informational (always PASS unless something fails to run).
+
+--set NAME=VALUE (repeatable): set MPC node parameters before flying (e.g. --set max_rate=1.0).
+
 --trajectory circle: take off and hover, switch the MPC to a horizontal circle about the
 takeoff point (via its parameters), fly --laps laps, switch back to hover. Reports the error
 against the MPC's own reference point (/px4_mpc/reference, stamped in sim time), the radial and
@@ -72,6 +81,7 @@ class Tracker(Node):
         self.create_subscription(Marker, "/px4_mpc/reference", self.on_ref, 50)
         self.refs = []     # (t [s], x, y, z, yaw deg)
         self.samples = []  # (t [s], x, y, z) in ENU; t = PX4 timestamp (sim time)
+        self.vels = []     # (t [s], vx, vy, vz) in ENU
         self.yaws = []     # (t [s], yaw deg) in ENU
         self.armed = False
 
@@ -113,6 +123,7 @@ class Tracker(Node):
     def on_pos(self, msg):
         # NED -> ENU, matching the MPC and RViz.
         self.samples.append((msg.timestamp * 1e-6, float(msg.y), float(msg.x), float(-msg.z)))
+        self.vels.append((msg.timestamp * 1e-6, float(msg.vy), float(msg.vx), float(-msg.vz)))
 
     def on_att(self, msg):
         # PX4 attitude (NED/FRD) -> ENU/FLU, as the MPC and the visualizer do; then its yaw.
@@ -204,6 +215,88 @@ def write_csv(node, args):
             w.writerows(rows)
 
 
+def joystick_test(node, args, wall):
+    """Stick steps via MAVLink MANUAL_CONTROL; see the module docstring."""
+    from pymavlink import mavutil
+    import threading
+
+    conn = mavutil.mavlink_connection("udpin:0.0.0.0:14540", source_system=255, source_component=190)
+    if conn.wait_heartbeat(timeout=30) is None:
+        print("ERROR: no MAVLink heartbeat on 14540")
+        return 2
+    sticks = [0, 0, 500, 0]  # x pitch, y roll, z throttle (500 = centre), r yaw
+    stop = threading.Event()
+
+    def sender():  # 20 Hz wall, like a GCS
+        while not stop.is_set():
+            conn.mav.manual_control_send(conn.target_system, *sticks, 0)
+            time.sleep(0.05)
+    th = threading.Thread(target=sender, daemon=True)
+    th.start()
+
+    def fly(dur):
+        if not node.spin_until_sim(node.now() + dur, wall(dur)):
+            raise RuntimeError("sim time stopped advancing")
+
+    # (label, sticks, axis (ENU unit), commanded speed). Yaw stays 0 (facing east): forward = +E,
+    # right = -N, up = +U.
+    max_speed, max_climb = args.joy_speed, args.joy_climb
+    steps = [("forward (pitch)", [1000, 0, 500, 0], (1, 0, 0), max_speed),
+             ("right (roll)", [0, 1000, 500, 0], (0, -1, 0), max_speed),
+             ("climb (throttle)", [0, 0, 1000, 0], (0, 0, 1), max_climb)]
+    results = []
+    try:
+        fly(6.0)  # take off and settle with centred sticks (also releases the throttle gate)
+        for label, st, axis, vcmd in steps:
+            p0 = node.samples[-1][1:]
+            t_on = node.now()
+            sticks[:] = st
+            fly(args.stick_time)
+            t_off = node.now()
+            p_off = node.samples[-1][1:]
+            sticks[:] = [0, 0, 500, 0]
+            fly(args.release_time)
+            t_end = node.now()
+
+            def along(p):
+                return sum((a - b) * c for a, b, c in zip(p, p0, axis))
+
+            def cross(p):
+                d = [a - b for a, b in zip(p, p0)]
+                al = sum(x * c for x, c in zip(d, axis))
+                return math.sqrt(max(0.0, sum(x * x for x in d) - al * al))
+            vel_on = [v for v in node.vels if t_on <= v[0] <= t_off]
+            t90 = next((v[0] - t_on for v in vel_on if sum(a * c for a, c in zip(v[1:], axis)) >= 0.9 * vcmd), None)
+            moving = [s for s in node.samples if t_on <= s[0] <= t_off]
+            after = [s for s in node.samples if t_off <= s[0] <= t_end]
+            max_along = max(along(s[1:]) for s in after)
+            final = along(after[-1][1:])
+            last2 = [s for s in after if s[0] >= t_end - 2.0]
+            results.append((label, vcmd, t90, max(cross(s[1:]) for s in moving),
+                            max_along - along(p_off), max_along - final,
+                            math.dist(last2[0][1:], last2[-1][1:]), max(cross(s[1:]) for s in after)))
+    except RuntimeError as e:
+        print(f"ERROR: {e}")
+        return 2
+    finally:
+        stop.set()
+        th.join(timeout=1.0)
+
+    flown = node.samples[-1][0] - node.samples[0][0]
+    mpc_rate = node.cmd_count / flown if flown > 0 else 0.0
+    print(f"\nMPC joystick test: full stick {args.stick_time:g} s, release {args.release_time:g} s "
+          f"(commanded {max_speed:g} m/s horizontal, {max_climb:g} m/s climb)")
+    print(f"{'step':<18}{'t90':>7}{'cross (moving)':>16}{'travel after release':>22}{'overshoot':>11}"
+          f"{'drift last 2s':>15}{'cross (after)':>15}")
+    for label, vcmd, t90, cm, trav, over, drift, ca in results:
+        t90s = f"{t90:.2f}s" if t90 is not None else "never"
+        print(f"{label:<18}{t90s:>7}{cm:>15.3f}m{trav:>21.3f}m{over:>10.3f}m{drift:>14.3f}m{ca:>14.3f}m")
+    note = "" if mpc_rate >= 45 else "  (below its 50 Hz: the MPC is not keeping up with the sim speed)"
+    print(f"MPC command rate: {mpc_rate:.1f} Hz in sim time{note}")
+    print("RESULT: PASS")
+    return 0
+
+
 def circle_test(node, args, wall):
     """Hover, fly --laps laps of a circle, return to hover. Returns the exit code."""
     hover_s = 8.0
@@ -292,7 +385,13 @@ def main():
     ap.add_argument("--speed", type=float, default=1.0, help="sim speed factor, only to size wall-clock timeouts")
     ap.add_argument("--csv", help="write the full trajectory to this CSV file")
     ap.add_argument("--arm-timeout", type=float, default=240.0, help="wall seconds to wait for arming")
-    ap.add_argument("--trajectory", choices=["steps", "circle"], default="steps")
+    ap.add_argument("--trajectory", choices=["steps", "circle", "joystick"], default="steps")
+    ap.add_argument("--stick-time", type=float, default=3.0, help="joystick: seconds of full stick")
+    ap.add_argument("--release-time", type=float, default=6.0, help="joystick: seconds after release")
+    ap.add_argument("--joy-speed", type=float, default=2.0, help="joystick: MPC joystick_max_speed")
+    ap.add_argument("--joy-climb", type=float, default=1.0, help="joystick: MPC joystick_max_climb")
+    ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
+                    help="set an MPC node parameter before flying (repeatable)")
     ap.add_argument("--radius", type=float, default=2.0, help="circle radius [m] (default 2)")
     ap.add_argument("--circle-speed", type=float, default=1.0, help="circle speed [m/s] (default 1)")
     ap.add_argument("--laps", type=float, default=2.0, help="laps after the speed ramp (default 2)")
@@ -324,8 +423,22 @@ def main():
     node.yaws = node.yaws[-1:]
     node.cmd_count = 0
 
-    if args.trajectory == "circle":
-        code = circle_test(node, args, wall)
+    if args.set:
+        values = {}
+        for item in args.set:
+            name, _, v = item.partition("=")
+            values[name] = {"true": True, "false": False}.get(v.lower(), v)
+            try:
+                values[name] = float(v)
+            except ValueError:
+                pass
+        if not node.param_client.wait_for_service(timeout_sec=10.0) or not node.set_params(**values):
+            print(f"ERROR: could not set {args.set}")
+            return 2
+        print(f"set: {values}")
+
+    if args.trajectory in ("circle", "joystick"):
+        code = (circle_test if args.trajectory == "circle" else joystick_test)(node, args, wall)
         write_csv(node, args)
         node.destroy_node()
         rclpy.shutdown()

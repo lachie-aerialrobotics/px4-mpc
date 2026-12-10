@@ -16,6 +16,8 @@
 #   --no-build  skip `make px4_sitl` (by default it runs and is a no-op if nothing changed)
 #   --model M   x500 (default) or tricopter_base; see sim_models.sh
 #   --circle    fly the circle trajectory test instead of the setpoint steps
+#   --joystick  MPC in joystick mode; stick steps sent as MAVLink MANUAL_CONTROL (see
+#               mpc_tracking_test.py); e.g. --test-arg --set --test-arg max_rate=1.0
 #   --test-arg ARG  extra argument for mpc_tracking_test.py (repeatable), e.g.
 #               --circle --test-arg --radius --test-arg 3 --test-arg --yaw-mode --test-arg tangent
 #   --mpc-arg K:=V  extra launch argument for mpc_quadrotor_launch.py (repeatable), e.g.
@@ -34,6 +36,7 @@ while [ $# -gt 0 ]; do
         --mpc-arg) MPC_ARGS+=("$2"); shift 2 ;;
         --model) MODEL_ARG="$2"; shift 2 ;;
         --circle) TEST_ARGS+=(--trajectory circle); shift ;;
+        --joystick) TEST_ARGS+=(--trajectory joystick); MPC_ARGS+=(trajectory:=joystick); shift ;;
         --test-arg) TEST_ARGS+=("$2"); shift 2 ;;
         *) echo "unknown option: $1"; exit 2 ;;
     esac

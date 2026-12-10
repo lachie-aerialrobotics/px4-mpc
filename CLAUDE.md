@@ -225,6 +225,34 @@ constraints, not maximum flight performance, so predictions must match reality.
   (+ Auto-Center Throttle); USB = Vehicle Setup > Joystick: enable, calibrate, throttle mode
   "center stick is zero throttle".
 
+## Joystick responsiveness (2026-12-10)
+
+User found joystick flying laggy with drift on all axes. Measured with
+`test_mpc_headless.sh --joystick` (stick steps as MAVLink MANUAL_CONTROL; `--test-arg --set
+--test-arg NAME=VALUE` sets MPC params before flying), x500 at 2x:
+
+| config | t90 | stop overshoot | drift last 2 s | cross (moving) |
+|---|---|---|---|---|
+| before (velocity-step carrot, max_rate 0.5, weight_rate 500) | 1.00 s | 1.10 m | 0.18 m | 0.34 m |
+| disturbance estimator off | 0.95 | 0.96 | 0.14 | 0.31 |
+| accel-limited carrot + braking reset + estimator freeze | 1.07 | 0.58 | 0.17 | 0.24 |
+| + max_rate 1.0, weight_rate 100 | 0.74 | 0.18 | 0.08 | 0.18 |
+| + max_rate 1.5, weight_rate 50 (now default) | 0.69 | 0.12 | 0.09 | 0.18 |
+
+- Causes: (1) rate limit/penalty made tilting slow (the main lag); (2) velocity steps with zero
+  reference acceleration, so no attitude/thrust feedforward; (3) on release the carrot stopped
+  where it was while the vehicle was ~1 m behind at full speed -> overshoot and return;
+  (4) the disturbance estimator absorbing rate-lag mismatch during manoeuvres (minor).
+- Fixes: `joystick_max_accel` (3 m/s^2; 0 = old behaviour): carrot velocity is a state moving to
+  the stick target at that acceleration, horizon reference carries the acceleration; on release
+  (horizontal / vertical separately) the carrot restarts from the vehicle's position and
+  velocity and brakes. `disturbance_freeze_rate` (0.1 rad/s): no d update while commanded
+  roll/pitch rate exceeds it. Defaults now max_rate 1.5 (model.max_rate), weight_rate 50;
+  setpoint-step test unchanged or slightly better; tricopter joystick test similar (0.08 m).
+- Remaining cross-axis on x500 FORWARD moves (~0.16 m north): the vehicle itself yaws ~6 deg
+  during hard pitch (PX4 mixer drops yaw authority first), the MPC then corrects; right moves
+  only 0.5 deg. Plant/PX4 side, not the MPC.
+
 ## Yaw tracking (added 2026-12-10)
 
 - `/set_pose` uses the yaw of the requested orientation (roll/pitch ignored). ENU: 0 = east, 90 = north.

@@ -50,7 +50,7 @@ class MultirotorRateMPC():
     # ~ sqrt(4 * yaw_rate / yaw) ~ 0.5 s.
     DEFAULT_WEIGHTS = {
         'pos': 10.0, 'vel': 10.0, 'tilt': 0.1, 'yaw': 320.0,
-        'thrust': 10.0, 'rate': 500.0, 'yaw_rate': 20.0,
+        'thrust': 10.0, 'rate': 50.0, 'yaw_rate': 20.0,   # rate was 500 (see model.max_rate)
         'pos_terminal': 300.0, 'vel_terminal': 100.0,
     }
 
