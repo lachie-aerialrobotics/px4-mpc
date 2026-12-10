@@ -382,6 +382,11 @@ class GroundTarget(StickCarrot):
             self.fast_brake = False
         b_brake = math.sqrt(min(max(excess, 0.0) / v_max, 1.0)) if self.fast_brake else 0.0
         goal = max(b_stick, b_speed, b_brake)
+        if self.follow.state == 'locked':
+            # Following a whale: a floor on the aggressiveness (harder acceleration, circle and
+            # MPC loosened in step; extra acceleration alone, with the circle fully enforced,
+            # brought back the line-tilting runaway).
+            goal = max(goal, self.follow.alpha * cfg.get('whale_beta', 0.0))
         if self.beta_force:
             goal = 1.0
         elif self.beta_hold:

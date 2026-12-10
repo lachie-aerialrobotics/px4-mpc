@@ -13,6 +13,8 @@ Uhlenbeck processes: speed around speed_mean, clipped to speed_min..speed_max <=
 whales that stray beyond arena_radius of the origin turn back towards it.
 scenario 'pass' (for tests): one whale of scale 1.4 from (pass_x, pass_y), heading east at
 pass_speed, straight, once the vehicle is above pass_start_altitude (so tests are repeatable).
+scenario 'wander': as 'pass', then after wander_delay s of motion it wanders, harder than the
+default (speed mean 2.5 m/s, turn sigma 0.1 rad/s, tau 8 s).
 
 Camera: pinhole, optical axis along the body line (line_angle_deg below the body x axis, as in
 the ground-target MPC), horizontal field of view camera_hfov_deg, aspect camera_aspect
@@ -145,6 +147,7 @@ class WhaleSim(Node):
             'turn_sigma': 0.05, 'turn_tau': 15.0, 'arena_radius': 60.0, 'spawn_radius': 40.0,
             'scale_min': 1.0, 'scale_max': 2.0,
             'pass_x': -25.0, 'pass_y': 1.0, 'pass_speed': 1.5, 'pass_start_altitude': 6.0,
+            'wander_delay': 20.0,
             'camera_hfov_deg': 80.0, 'camera_aspect': 16.0 / 9.0, 'line_angle_deg': 70.0,
             'camera_max_range': 60.0, 'resolution': 0.15, 'rate': 10.0,
         }
@@ -153,7 +156,8 @@ class WhaleSim(Node):
         P = {k: self.get_parameter(k).value for k in params}
         self.cfg = P
         rng = np.random.default_rng(int(P['seed']))
-        if P['scenario'] == 'pass':
+        self.moving_time = 0.0
+        if P['scenario'] in ('pass', 'wander'):
             self.whales = [Whale(P['pass_x'], P['pass_y'], 0.0, P['pass_speed'], 1.4, rng, True)]
         else:
             self.whales = []
@@ -196,12 +200,17 @@ class WhaleSim(Node):
         t = now.nanoseconds * 1e-9
         if t <= 0.0:
             return  # no sim clock yet
-        held = (self.cfg['scenario'] == 'pass' and (
+        held = (self.cfg['scenario'] in ('pass', 'wander') and (
             self.position is None or self.position[2] < self.cfg['pass_start_altitude']))
         if self.last_t is not None and not held:
             dt = min(max(t - self.last_t, 0.0), 0.5)
+            self.moving_time += dt
+            cfg = self.cfg
+            if cfg['scenario'] == 'wander' and self.moving_time > cfg['wander_delay']:
+                self.whales[0].fixed = False
+                cfg = dict(cfg, speed_mean=2.5, turn_sigma=0.1, turn_tau=8.0)
             for w in self.whales:
-                w.step(dt, self.cfg)
+                w.step(dt, cfg)
         self.last_t = t
         stamp = now.to_msg()
         self.publish_truth(stamp)

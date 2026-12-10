@@ -53,6 +53,8 @@ from nav_msgs.msg import Path
 from geometry_msgs.msg import PoseStamped
 from visualization_msgs.msg import Marker
 
+from geometry_msgs.msg import TransformStamped
+from tf2_ros import TransformBroadcaster
 from px4_msgs.msg import OffboardControlMode
 from px4_msgs.msg import VehicleStatus
 from px4_msgs.msg import VehicleAttitude
@@ -167,6 +169,10 @@ class QuadrotorMPC(Node):
         self.throttle_centred = False
 
         self.set_pose_srv = self.create_service(SetPose, '/set_pose', self.add_set_pos_callback)
+        # TF for RViz: map -> base_link (vehicle pose, ENU / FLU) and map -> base_follow (vehicle
+        # position only, axes = map's): RViz's view targets base_follow, so it follows the
+        # vehicle without turning with it.
+        self.tf_broadcaster = TransformBroadcaster(self)
 
         self.publisher_offboard_mode = self.create_publisher(OffboardControlMode, '/fmu/in/offboard_control_mode', qos_profile)
         self.publisher_rates_setpoint = self.create_publisher(VehicleRatesSetpoint, '/fmu/in/vehicle_rates_setpoint', qos_profile)
@@ -582,6 +588,8 @@ class QuadrotorMPC(Node):
 
         u_pred, x_pred = self.solve_mpc(x0)
         self.publish_extras(x_pred, origin, R_ref)
+        if self.loop_count % 2 == 0:  # 25 Hz
+            self.publish_tf()
 
         if self.loop_count % 5 == 0:  # 10 Hz: building the Path costs ~0.6 ms
             predicted_path_msg = Path()
@@ -652,6 +660,25 @@ class QuadrotorMPC(Node):
         """Set the solver's stage parameters (ref: the sampled trajectory; origin, R_ref: the MPC
         frame in the world)."""
         self.mpc.set_stage_params(self.hover_thrust, d_frame, yref, yref_e)
+
+    def publish_tf(self):
+        stamp = self.get_clock().now().to_msg()
+        p, q = self.vehicle_local_position, self.vehicle_attitude
+        tfs = []
+        for child, rot in (('base_link', q), ('base_follow', (1.0, 0.0, 0.0, 0.0))):
+            t = TransformStamped()
+            t.header.stamp = stamp
+            t.header.frame_id = 'map'
+            t.child_frame_id = child
+            t.transform.translation.x = float(p[0])
+            t.transform.translation.y = float(p[1])
+            t.transform.translation.z = float(p[2])
+            t.transform.rotation.w = float(rot[0])
+            t.transform.rotation.x = float(rot[1])
+            t.transform.rotation.y = float(rot[2])
+            t.transform.rotation.z = float(rot[3])
+            tfs.append(t)
+        self.tf_broadcaster.sendTransform(tfs)
 
     def publish_extras(self, x_pred, origin, R_ref):
         """Extra visualisation after each solve (x_pred in the MPC frame)."""

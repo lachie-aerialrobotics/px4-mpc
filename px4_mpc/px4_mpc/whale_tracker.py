@@ -109,7 +109,7 @@ class Track:
 
 
 class BlobTracker:
-    def __init__(self, min_area=1.0, gate=4.0, max_coast=3.0, confirm_hits=3, accel_noise=0.5,
+    def __init__(self, min_area=1.0, gate=4.0, max_coast=3.0, confirm_hits=3, accel_noise=1.0,
                  meas_std=0.3, meas_std_truncated=1.5):
         self.min_area = min_area
         self.gate = gate
@@ -203,6 +203,7 @@ class WhaleFollow:
     idle -> candidate: a tracked whale touches the circle while the pilot is in the precise zone
             (no stick beyond it, aggressiveness ~0). Several: the nearest.
     candidate -> locked: the same whale for capture_time seconds.
+    (While locked, GroundTarget also keeps its aggressiveness beta at least alpha x whale_beta.)
     locked: the circle moves with the whale: drift velocity = alpha (v_whale + pull), pull =
             pull_gain x (whale point - circle centre), at most max_pull. The whale point is an
             offset in the whale's frame, set at lock to where the circle already is (clamped into
@@ -214,8 +215,8 @@ class WhaleFollow:
     Optional: align_yaw turns the heading towards the whale's at up to max_yaw_rate.
     """
 
-    def __init__(self, capture_time=1.0, ramp_time=2.0, pull_gain=0.4, max_pull=1.5,
-                 release_stick=0.15, offset_fill=0.6):
+    def __init__(self, capture_time=0.5, ramp_time=1.0, pull_gain=1.0, max_pull=3.0,
+                 release_stick=0.15, offset_fill=0.4):
         self.capture_time = capture_time
         self.ramp_time = ramp_time
         self.pull_gain = pull_gain

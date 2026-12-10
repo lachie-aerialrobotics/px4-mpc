@@ -94,7 +94,7 @@ class Tracker(Node):
         self.create_subscription(PoseArray, "/whale_sim/truth", self.on_truth, 10)
         self.lock = []     # (t, status) on change
         self.circle = None  # (x, y) latest circle centre
-        self.whale = None   # (x, y) latest true centre of the first whale
+        self.whale = None   # (x, y, heading) latest true centre and heading of the first whale
 
     def on_lock(self, msg):
         if not self.lock or self.lock[-1][1] != msg.data:
@@ -107,7 +107,8 @@ class Tracker(Node):
 
     def on_truth(self, msg):
         if msg.poses:
-            self.whale = (msg.poses[0].position.x, msg.poses[0].position.y)
+            p, o = msg.poses[0].position, msg.poses[0].orientation
+            self.whale = (p.x, p.y, 2.0 * math.atan2(o.z, o.w))
 
     def on_cmd(self, msg):
         self.cmd_count += 1
@@ -302,11 +303,16 @@ def whale_test(node, args, sticks, fly, stop, th):
             print("RESULT: FAIL (no lock)")
             return 1
         t_lock = node.now()
-        errs = []
-        while node.now() < t_lock + 25.0:
+        errs, inside = [], []
+        while node.now() < t_lock + args.whale_track_time:
             fly(0.2)
             if node.now() > t_lock + 5.0 and node.circle and node.whale:
-                errs.append(math.dist(node.circle, node.whale))
+                wx, wy, wh = node.whale
+                dx, dy = node.circle[0] - wx, node.circle[1] - wy
+                u = math.cos(wh) * dx + math.sin(wh) * dy
+                v = -math.sin(wh) * dx + math.cos(wh) * dy
+                errs.append(math.hypot(dx, dy))
+                inside.append((u / 3.5) ** 2 + (v / 1.4) ** 2 <= 1.0)  # scale 1.4: 7 m x 2.8 m
         tilt_track = max(a for t, a in node.tilts if t_lock <= t)
         sticks[:] = [0, 1000, 500, 0]
         t_rel = node.now()
@@ -326,7 +332,9 @@ def whale_test(node, args, sticks, fly, stop, th):
     t_release = released[0] - t_rel if released else None
     tilt_max = max(a for t, a in node.tilts if t >= t0)
     print(f"\nwhale test: locked {t_lock - t0:.1f} s after the climb; circle to whale centre "
-          f"mean {mean_err:.2f} m, max {max_err:.2f} m (5..25 s after the lock); tilt while "
+          f"mean {mean_err:.2f} m, max {max_err:.2f} m, centre on the whale "
+          f"{100.0 * sum(inside) / max(len(inside), 1):.0f}% (5..{args.whale_track_time:g} s "
+          f"after the lock); tilt while "
           f"tracking {tilt_track:.0f} deg, overall {tilt_max:.0f} deg; released "
           + (f"{t_release:.2f} s after the stick" if t_release is not None else "NOT")
           + f"; re-locks {len(relock)}")
@@ -522,6 +530,8 @@ def main():
     ap.add_argument("--whale-test", action="store_true",
                     help="joystick: whale follow test (needs mpc_ground_target with whales:=true "
                          "whale_scenario:=pass)")
+    ap.add_argument("--whale-track-time", type=float, default=25.0,
+                    help="whale test: seconds to follow before the release")
     ap.add_argument("--joy-speed", type=float, default=2.0,
                     help="joystick: horizontal speed the stick steps command (for t90)")
     ap.add_argument("--stick-level", type=float, default=1.0,

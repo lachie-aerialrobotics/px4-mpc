@@ -540,11 +540,16 @@ the detector's tracking: **the contract is a ground mask only**, with no identit
     velocity.
 - **`whale_tracker.WhaleFollow`** (in `GroundTarget`): idle → candidate → locked.
   - **Candidate:** a tracked whale touches the circle and the pilot is in the precise zone.
-  - **Lock:** after `whale_capture_time` (1 s).
+  - **Lock:** after `whale_capture_time` (0.5 s).
   - **Locked:** drift velocity α(v_whale + pull) is added to the stick target. α ramps up over
-    `whale_ramp_time` (2 s). pull = `whale_pull_gain` (0.4/s) × (whale point − centre), at most
-    1.5 m/s. The whale point is set at lock to where the circle is (clamped into 0.6 of the
+    `whale_ramp_time` (1 s). pull = `whale_pull_gain` (1.0/s) × (whale point − centre), at most
+    3 m/s. The whale point is set at lock to where the circle is (clamped into 0.4 of the
     ellipse); the sticks move it, in the whale's frame.
+  - While locked, the aggressiveness β is at least α × `whale_beta` (0.3): harder acceleration
+    with the circle and MPC loosened in step.
+    - Tried first, and failed: extra acceleration alone (1 m/s² with the circle fully
+      enforced). It brought back the line-tilting runaway (vehicle drifted 10 m sideways,
+      51° tilt, guard tripped).
   - **Release:** stick beyond `whale_release_stick` (0.15 of the outer zone). That whale is then
     blocked until the circle has left it. Losing the track (dropped by the tracker) also
     releases.
@@ -560,6 +565,21 @@ the detector's tracking: **the contract is a ground mask only**, with no identit
   x500 at 2x: lock 1 s after first contact; circle within 0.94 m of the whale centre on average
   (max 1.8 m, mostly the kept offset); tilt 5° while tracking; released 0.1 s after full stick;
   no re-lock; 50 Hz. Aggressive script with 6 random whales: PASS.
+- **More aggressive follow** (same day), scenario `wander` (as `pass`, then after 20 s it
+  wanders: speed mean 2.5 m/s, turn sigma 0.1 rad/s, tau 8 s), 45 s locked, seeds 1 and 2:
+
+  | | Mean from centre | Max | Centre on whale | Hit point outside |
+  |---|---|---|---|---|
+  | Before | 1.38 / 0.87 m | 2.45 / 2.55 m | 82% / 100% | about 4% |
+  | After | 0.36 / 0.45 m | 1.0 / 1.35 m | 100% | 7–11% |
+
+  Tilt while tracking 8° both. Tracker `accel_noise` 1.0 (was 0.5).
+  `--whale-track-time` sets the follow time in the test.
+- **RViz follows the vehicle:**
+  - The base node broadcasts TF map → `base_link` (pose) and map → `base_follow` (position
+    only, map axes) at 25 Hz.
+  - config.rviz's Orbit view targets `base_follow`. Set Target Frame to `<Fixed Frame>` in the
+    Views panel for a fixed view.
 - **Kill patterns:** stop_mpc_demo.sh and test_mpc_headless.sh must include
   `[p]x4_mpc/whale_sim`. Before that was added, stale whale_sims survived the tests and
   published a second set of whales.

@@ -126,7 +126,8 @@ class GroundTargetMPC(QuadrotorMPC):
             f.release_stick = float(t['whale_release_stick'])
         now = self.get_clock().now().nanoseconds * 1e-9
         whales = self.whale_tracker.estimates(now) if t['whale_follow'] else None
-        return dict(cfg, whales=whales, whale_align_yaw=bool(t['whale_align_yaw']), target_radius=float(t['target_radius']),
+        return dict(cfg, whales=whales, whale_align_yaw=bool(t['whale_align_yaw']),
+                    whale_beta=float(t['whale_beta']), target_radius=float(t['target_radius']),
                     tilt_share=float(t['target_tilt_share']),
                     precise_stick=float(t['precise_stick']),
                     precise_speed=float(t['precise_speed']),
@@ -225,14 +226,17 @@ class GroundTargetMPC(QuadrotorMPC):
                                 'ground_target: if the hit point gets this many radii from the '
                                 'centre, track the level reference position instead (base MPC) '
                                 'until it is back inside the circle'),
-            'whale_capture_time': (1.0, 0.0, 10.0,
+            'whale_capture_time': (0.5, 0.0, 10.0,
                                    'whale follow: seconds a tracked whale must touch the circle '
                                    '(pilot in the precise zone) before the circle locks on'),
-            'whale_ramp_time': (2.0, 0.1, 10.0,
+            'whale_ramp_time': (1.0, 0.1, 10.0,
                                 'whale follow: seconds for the circle to take up the whale\'s motion'),
-            'whale_pull_gain': (0.4, 0.0, 2.0,
+            'whale_pull_gain': (1.0, 0.0, 2.0,
                                 'whale follow: pull [1/s] of the circle towards its point on the '
                                 'whale (set at lock, moved by the sticks)'),
+            'whale_beta': (0.3, 0.0, 1.0,
+                           'whale follow: aggressiveness floor while locked (0 = precise limits; '
+                           'more = harder acceleration, circle loosened in step)'),
             'whale_release_stick': (0.15, 0.0, 1.0,
                                     'whale follow: stick beyond the precise zone (fraction of the '
                                     'outer zone) that releases the whale'),
