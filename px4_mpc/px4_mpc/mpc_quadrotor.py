@@ -34,6 +34,7 @@
 
 from px4_mpc.models.multirotor_rate_model import MultirotorRateModel
 from px4_mpc.controllers.multirotor_rate_mpc import MultirotorRateMPC
+from px4_mpc.px4_params import read_px4_params
 
 __author__ = "Jaeyoung Lim"
 __contact__ = "jalim@ethz.ch"
@@ -42,6 +43,7 @@ import rclpy
 import numpy as np
 from rclpy.node import Node
 from rclpy.clock import Clock
+from rcl_interfaces.msg import ParameterDescriptor, FloatingPointRange, SetParametersResult
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy
 
 from nav_msgs.msg import Path
@@ -156,32 +158,6 @@ class QuadrotorMPC(Node):
         # Create Quadrotor and controller objects
         self.model = MultirotorRateModel()
 
-        # Parameters. The MPC deliberately has very few vehicle-specific ones:
-        #   hover_thrust               nominal normalised hover thrust, used until PX4's estimate
-        #                              is valid (or always, if use_hover_thrust_estimate is false)
-        #   use_hover_thrust_estimate  take the hover thrust from PX4's online estimator
-        #   disturbance_time_constant  [s] low-pass time constant of the disturbance estimate
-        #                              (offset-free MPC); <= 0 disables it
-        #   disturbance_max            [m/s^2] clamp on each disturbance component
-        #   thrust_scale               TESTING ONLY: multiplies the thrust actually sent, to
-        #                              emulate a model mismatch the controller doesn't know about
-        self.declare_parameter('hover_thrust', self.model.hover_thrust)
-        self.declare_parameter('use_hover_thrust_estimate', True)
-        self.declare_parameter('disturbance_time_constant', 1.0)
-        self.declare_parameter('disturbance_max', 3.0)
-        self.declare_parameter('thrust_scale', 1.0)
-        self.hover_thrust = float(self.get_parameter('hover_thrust').value)
-        self.use_hover_thrust_estimate = bool(self.get_parameter('use_hover_thrust_estimate').value)
-        self.disturbance_tau = float(self.get_parameter('disturbance_time_constant').value)
-        self.disturbance_max = float(self.get_parameter('disturbance_max').value)
-        self.thrust_scale = float(self.get_parameter('thrust_scale').value)
-        self.get_logger().info(
-            f'hover_thrust {self.hover_thrust} (PX4 estimate: {self.use_hover_thrust_estimate}), '
-            f'disturbance tau {self.disturbance_tau} s, thrust_scale {self.thrust_scale}')
-
-        # Spawn Controller
-        self.mpc = MultirotorRateMPC(self.model)
-
         self.vehicle_attitude = np.array([1.0, 0.0, 0.0, 0.0])
         self.vehicle_local_position = np.array([0.0, 0.0, 0.0])
         self.vehicle_local_velocity = np.array([0.0, 0.0, 0.0])
@@ -194,6 +170,104 @@ class QuadrotorMPC(Node):
         self.last_status_log = 0.0
         self.setpoint_position = np.array([0.0, 0.0, 3.0])
         self.setpoint_yaw = 0.0  # rad, ENU (0 = facing east, counter-clockwise positive)
+
+        # Tunables (reads PX4's limits over MAVLink first), then the controller.
+        self.declare_tunables()
+        self.mpc = MultirotorRateMPC(self.model)
+        self.apply_tunables()
+
+    # PX4 parameters that bound the MPC's tunables, and the values used if PX4 doesn't answer
+    # (PX4's own defaults; hover thrust as measured on the SITL x500).
+    PX4_LIMITS = {
+        'MPC_THR_HOVER': 0.73, 'MPC_THR_MIN': 0.12, 'MPC_THR_MAX': 1.0,
+        'MC_ROLLRATE_MAX': 220.0, 'MC_PITCHRATE_MAX': 220.0, 'MC_YAWRATE_MAX': 200.0,
+    }
+
+    def declare_tunables(self):
+        """Declare every tunable as a ROS parameter with a range, so rqt_reconfigure shows sliders.
+
+        Ranges come from PX4's parameters, read once over MAVLink at startup (descriptors can't
+        change after declaration). Bounds and weights are applied to the running solver on change.
+        """
+        self.declare_parameter('mavlink_url', 'udpin:0.0.0.0:14540', ParameterDescriptor(
+            description='MAVLink link to read PX4 parameters from at startup', read_only=True))
+        self.declare_parameter('px4_param_timeout', 60.0, ParameterDescriptor(
+            description='seconds to wait for PX4 at startup', read_only=True))
+        url = self.get_parameter('mavlink_url').value
+        timeout = float(self.get_parameter('px4_param_timeout').value)
+
+        read = read_px4_params(list(self.PX4_LIMITS), url=url, timeout=timeout, logger=self.get_logger())
+        px4 = {k: read.get(k, v) for k, v in self.PX4_LIMITS.items()}
+        self.get_logger().info('PX4 limits ' + ', '.join(
+            f'{k}={v:g}' + ('' if k in read else ' (default)') for k, v in px4.items()))
+        thr_min, thr_max = px4['MPC_THR_MIN'], px4['MPC_THR_MAX']
+        rate_max = np.radians(min(px4['MC_ROLLRATE_MAX'], px4['MC_PITCHRATE_MAX']))
+        yaw_rate_max = np.radians(px4['MC_YAWRATE_MAX'])
+
+        # name: (default, min, max, description)
+        floats = {
+            'max_rate': (0.5, 0.05, rate_max,
+                         'roll/pitch rate limit [rad/s]; max = PX4 MC_ROLL/PITCHRATE_MAX'),
+            'max_yaw_rate': (1.0, 0.05, yaw_rate_max, 'yaw rate limit [rad/s]; max = PX4 MC_YAWRATE_MAX'),
+            'thrust_min': (thr_min, thr_min, thr_max, 'normalised thrust lower bound; range = PX4 MPC_THR_MIN..MAX'),
+            'thrust_max': (thr_max, thr_min, thr_max, 'normalised thrust upper bound; range = PX4 MPC_THR_MIN..MAX'),
+            'hover_thrust': (px4['MPC_THR_HOVER'], thr_min, thr_max,
+                             'hover thrust used until PX4\'s estimate is valid, or always if '
+                             'use_hover_thrust_estimate is false; default = PX4 MPC_THR_HOVER'),
+            'disturbance_time_constant': (1.0, 0.0, 5.0,
+                                          'disturbance estimate low-pass [s]; 0 disables (d reset to 0)'),
+            'disturbance_max': (3.0, 0.0, 9.81, 'clamp on each disturbance component [m/s^2]'),
+            'thrust_scale': (1.0, 0.5, 1.5, 'TESTING ONLY: scales the thrust actually sent (hidden mismatch)'),
+        }
+        weight_ranges = {  # (min, max); defaults from MultirotorRateMPC.DEFAULT_WEIGHTS
+            'pos': (0.0, 100.0), 'vel': (0.0, 100.0), 'tilt': (0.0, 10.0), 'yaw': (0.0, 3200.0),
+            'thrust': (0.1, 100.0), 'rate': (1.0, 5000.0), 'yaw_rate': (0.1, 200.0),
+            'pos_terminal': (0.0, 3000.0), 'vel_terminal': (0.0, 1000.0),
+        }
+        for k, (lo, hi) in weight_ranges.items():
+            floats['weight_' + k] = (MultirotorRateMPC.DEFAULT_WEIGHTS[k], lo, hi, f'cost weight: {k}')
+
+        for name, (default, lo, hi, desc) in floats.items():
+            descriptor = ParameterDescriptor(description=desc, floating_point_range=[
+                FloatingPointRange(from_value=float(lo), to_value=float(hi), step=0.0)])
+            self.declare_parameter(name, float(np.clip(default, lo, hi)), descriptor)
+        self.declare_parameter('use_hover_thrust_estimate', True, ParameterDescriptor(
+            description='take the hover thrust from PX4\'s online estimator'))
+
+        self.tunables = {name: self.get_parameter(name).value
+                         for name in list(floats) + ['use_hover_thrust_estimate']}
+        self.hover_thrust = float(self.tunables['hover_thrust'])
+        self.hover_thrust_estimate = None  # latest valid PX4 estimate
+        self.add_on_set_parameters_callback(self.on_set_parameters)
+        self.get_logger().info('tunables: ' + ', '.join(f'{k}={v:g}' for k, v in self.tunables.items()))
+
+    def on_set_parameters(self, params):
+        new = dict(self.tunables)
+        for p in params:
+            if p.name in ('mavlink_url', 'px4_param_timeout'):
+                return SetParametersResult(successful=False, reason='read-only (startup only)')
+            if p.name in new:
+                new[p.name] = p.value
+        if new['thrust_min'] >= new['thrust_max'] - 0.05:
+            return SetParametersResult(successful=False, reason='thrust_min must be < thrust_max - 0.05')
+        self.tunables = new
+        self.apply_tunables()
+        return SetParametersResult(successful=True)
+
+    def apply_tunables(self):
+        t = self.tunables
+        self.mpc.set_input_bounds(t['thrust_min'], t['thrust_max'], t['max_rate'], t['max_yaw_rate'])
+        self.mpc.set_weights({k[len('weight_'):]: v for k, v in t.items() if k.startswith('weight_')})
+        self.use_hover_thrust_estimate = bool(t['use_hover_thrust_estimate'])
+        self.disturbance_tau = float(t['disturbance_time_constant'])
+        self.disturbance_max = float(t['disturbance_max'])
+        self.thrust_scale = float(t['thrust_scale'])
+        if self.use_hover_thrust_estimate and self.hover_thrust_estimate is not None:
+            self.hover_thrust = self.hover_thrust_estimate
+        else:
+            self.hover_thrust = float(t['hover_thrust'])
+        if self.disturbance_tau <= 0.0:
+            self.disturbance[:] = 0.0
 
     def vehicle_attitude_callback(self, msg):
         # PX4 attitude (world NED, body FRD) -> world ENU, body FLU, as (qw, qx, qy, qz).
@@ -217,8 +291,10 @@ class QuadrotorMPC(Node):
         self.vehicle_local_acceleration[2] = -msg.az
 
     def hover_thrust_callback(self, msg):
-        if self.use_hover_thrust_estimate and msg.valid and 0.05 < msg.hover_thrust < 0.95:
-            self.hover_thrust = float(msg.hover_thrust)
+        if msg.valid and 0.05 < msg.hover_thrust < 0.95:
+            self.hover_thrust_estimate = float(msg.hover_thrust)
+            if self.use_hover_thrust_estimate:
+                self.hover_thrust = self.hover_thrust_estimate
 
     def land_detected_callback(self, msg):
         self.landed = bool(msg.landed or msg.maybe_landed or msg.ground_contact)

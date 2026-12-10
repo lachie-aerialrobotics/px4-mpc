@@ -127,7 +127,9 @@ constraints, not maximum flight performance, so predictions must match reality.
   regeneration). `d` = constant unmodelled acceleration in the setpoint-yaw frame: `v_dot += d`.
 - `T_hover` comes from PX4's `mc_hover_thrust_estimator` via `/fmu/out/hover_thrust_estimate`
   (added to `dds_topics.yaml` in PX4-Autopilot-AAM nmp_mpc), used when `valid`; parameter
-  `hover_thrust` (0.73) is the fallback. SITL x500 estimate: ~0.722 (airframe's MPC_THR_HOVER is 0.60).
+  `hover_thrust` (default = PX4's MPC_THR_HOVER) is the fallback. SITL x500 estimate: ~0.722; the
+  airframe sets MPC_THR_HOVER 0.60, so the sim scripts export `PX4_PARAM_MPC_THR_HOVER=0.72`
+  (with 0.60 the takeoff overshoot was 0.22 m instead of 0.05 m).
 - `d` estimate (node, `update_disturbance`): low-pass (tau `disturbance_time_constant`, 1 s;
   <= 0 disables) of `a_measured (EKF ax/ay/az) - a_model(last T sent, d=0)`, in ENU world,
   clamped to +/- `disturbance_max` (3 m/s^2). Only updated in Offboard and off the ground; reset
@@ -142,6 +144,30 @@ constraints, not maximum flight performance, so predictions must match reality.
 - Results 2026-12-10 (x4): nominal PASS, vertical error at step ends within +/-1 cm (was +4..6 cm),
   d_z ~ -0.07. thrust_scale 0.85 with d off: FAIL, sits 0.45 m low on every step. With d on: PASS,
   d_z -1.81 (theory -1.74 + the -0.07 baseline), vertical within +/-1.5 cm, settle ~2.5 s.
+
+## MPC tunables, PX4 limits and rqt_reconfigure (added 2026-12-10)
+
+- All tunables are ROS parameters of `/px4_mpc/mpc_quadrotor` with ranges (`declare_tunables` in
+  `mpc_quadrotor.py`), applied to the running solver on change (`apply_tunables`; acados
+  `constraints_set` lbu/ubu and `cost_set` W, no regeneration): `max_rate`, `max_yaw_rate`,
+  `thrust_min`, `thrust_max`, `hover_thrust`, `use_hover_thrust_estimate`,
+  `disturbance_time_constant`, `disturbance_max`, `thrust_scale`, `weight_*` (pos, vel, tilt, yaw,
+  thrust, rate, yaw_rate, pos_terminal, vel_terminal; defaults in `MultirotorRateMPC.DEFAULT_WEIGHTS`).
+- Ranges/defaults from PX4 parameters, read once at startup over MAVLink (`px4_params.py`,
+  pymavlink, `mavlink_url` default `udpin:0.0.0.0:14540` = SITL's offboard link; waits up to
+  `px4_param_timeout` 60 s, falls back to PX4's defaults): thrust bounds and hover range =
+  MPC_THR_MIN..MAX, hover default = MPC_THR_HOVER, rate maxima = MC_ROLL/PITCH/YAWRATE_MAX.
+  Descriptor ranges can't change after declaration, hence read-before-declare.
+- The MPC's own rate limits stay small (0.5 / 1.0 rad/s) on purpose: PX4 does NOT clamp offboard
+  rate setpoints (MulticopterRateControl passes them through; MC_*RATE_MAX only limit PX4's own
+  attitude controller, 220 deg/s), and the MPC's model assumes rates change instantly.
+- Out-of-range sets are rejected by rclpy; `thrust_min >= thrust_max - 0.05` by the node.
+- `rqt_reconfigure` opens with the demo (launch arg `reconfigure`, default = `rviz`); select
+  `/px4_mpc/mpc_quadrotor`. CLI: `ros2 param set /px4_mpc/mpc_quadrotor max_rate 0.3`.
+- Verified 2026-12-10 headless: all 6 PX4 params read; live max_rate 0.3 / weight_pos 20 set
+  mid-flight, test still PASS; out-of-range and thrust_min checks rejected.
+- Pitfall: a Bash command line containing `mpc_quadrotor` gets killed by the test's cleanup pkill
+  (exit 144); put such commands in a script file or run them in a separate call.
 
 ## Yaw tracking (added 2026-12-10)
 

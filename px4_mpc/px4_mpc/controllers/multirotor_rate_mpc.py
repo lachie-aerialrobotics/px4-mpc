@@ -37,12 +37,38 @@ import scipy.linalg
 import casadi as cs
 
 class MultirotorRateMPC():
+    # Cost weights (acados' NONLINEAR_LS cost is 1/2 |y - yref|^2_W, so W = 2 * these).
+    #   pos, vel           stage position / velocity error
+    #   tilt               roll/pitch (quaternion qx, qy); small, so position drives the tilt
+    #   yaw                quaternion qz (~ yaw error / 2), stage and terminal
+    #   thrust             thrust acceleration away from equilibrium (m/s^2)
+    #   rate, yaw_rate     roll/pitch and yaw body rates
+    #   pos_terminal, vel_terminal
+    # Yaw: roll and pitch are driven by the position cost, but yaw is not, so yaw is set only by
+    # the yaw weight against the yaw-rate weight. Originally (qz 0.2 vs yaw rate 1000, no terminal
+    # qz) yaw was effectively uncontrolled. For small errors it is an LQR with time constant
+    # ~ sqrt(4 * yaw_rate / yaw) ~ 0.5 s.
+    DEFAULT_WEIGHTS = {
+        'pos': 10.0, 'vel': 10.0, 'tilt': 0.1, 'yaw': 320.0,
+        'thrust': 10.0, 'rate': 500.0, 'yaw_rate': 20.0,
+        'pos_terminal': 300.0, 'vel_terminal': 100.0,
+    }
+
+    @staticmethod
+    def weight_matrices(w):
+        Q_mat = 2*np.diag([w['pos']]*3 + [w['vel']]*3 + [0.0, w['tilt'], w['tilt'], w['yaw']])
+        R_mat = 2*np.diag([w['thrust'], w['rate'], w['rate'], w['yaw_rate']])
+        Q_e = 2*np.diag([w['pos_terminal']]*3 + [w['vel_terminal']]*3 + [0.0, 0.0, 0.0, w['yaw']])
+        return Q_mat, R_mat, Q_e
+
     def __init__(self, model):
         self.model = model
         self.Tf = 1.0
         self.N = 50
 
         self.x0 = np.array([0.01, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+
+        self.weights = dict(self.DEFAULT_WEIGHTS)
 
         # Runtime parameters [T_hover, d_x, d_y, d_z]; see MultirotorRateModel.
         self.params = np.array([model.hover_thrust, 0.0, 0.0, 0.0])
@@ -71,19 +97,9 @@ class MultirotorRateMPC():
         # set dimensions
         ocp.dims.N = N_horizon
 
-        # set cost
-        # Yaw: roll and pitch are driven by the position cost, but yaw is not, so yaw is set only
-        # by the qz weight against the yaw-rate weight. Previously (qz 0.2 vs yaw rate 1000, and
-        # no terminal qz weight) yaw was effectively uncontrolled. qz ~ yaw_err / 2, so for small
-        # errors this is an LQR with time constant ~ sqrt(4 * R_yaw / Q_qz) ~ 0.5 s.
-        Q_QZ = 2*3.2e2
-        R_YAW = 2*2e1
-        Q_mat = 2*np.diag([1e1, 1e1, 1e1, 1e1, 1e1, 1e1, 0.0, 0.1, 0.1, 0.0])
-        Q_mat[9, 9] = Q_QZ
-        Q_e = 2*np.diag([3e2, 3e2, 3e2, 1e2, 1e2, 1e2, 0.0, 0.0, 0.0, 0.0])
-        Q_e[9, 9] = Q_QZ
-        R_mat = 2*np.diag([1e1, 5e2, 5e2, 0.0])
-        R_mat[3, 3] = R_YAW
+        # set cost: weights come from self.weights (see weight_matrices); they can also be changed
+        # at runtime with set_weights(), without regenerating the solver.
+        Q_mat, R_mat, Q_e = self.weight_matrices(self.weights)
 
         # TODO: How do you add terminal costs?
 
@@ -107,7 +123,7 @@ class MultirotorRateMPC():
         ocp.cost.yref  = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
         ocp.cost.yref_e = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
 
-        # set constraints
+        # set constraints (input bounds; changeable at runtime with set_input_bounds())
         wmax_yaw = self.model.max_yaw_rate
         ocp.constraints.lbu = np.array([0.0, -wmax, -wmax, -wmax_yaw])
         ocp.constraints.ubu = np.array([+Tmax,  wmax, wmax, wmax_yaw])
@@ -140,6 +156,23 @@ class MultirotorRateMPC():
         # (The upstream code also built an AcadosSimSolver here; it was never used.)
 
         return ocp_solver
+
+    def set_weights(self, weights):
+        """Change cost weights at runtime (dict with any of DEFAULT_WEIGHTS' keys)."""
+        self.weights.update(weights)
+        Q_mat, R_mat, Q_e = self.weight_matrices(self.weights)
+        W = scipy.linalg.block_diag(Q_mat, R_mat)
+        for i in range(self.N):
+            self.ocp_solver.cost_set(i, 'W', W)
+        self.ocp_solver.cost_set(self.N, 'W', Q_e)
+
+    def set_input_bounds(self, thrust_min, thrust_max, max_rate, max_yaw_rate):
+        """Change input bounds at runtime (normalised thrust, rad/s)."""
+        lbu = np.array([thrust_min, -max_rate, -max_rate, -max_yaw_rate])
+        ubu = np.array([thrust_max, max_rate, max_rate, max_yaw_rate])
+        for i in range(self.N):
+            self.ocp_solver.constraints_set(i, 'lbu', lbu)
+            self.ocp_solver.constraints_set(i, 'ubu', ubu)
 
     def set_params(self, hover_thrust, disturbance):
         """Set the runtime parameters on every shooting node."""

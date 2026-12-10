@@ -27,6 +27,10 @@ QGC_EXE='C:\Program Files\QGroundControl\QGroundControl.exe'
 # Sim time: PX4 reads ROS message timestamps as its own (Gazebo) clock instead of syncing them to
 # the agent's wall clock. Matches the ROS side running with use_sim_time (gz_clock_bridge -> /clock).
 export PX4_PARAM_UXRCE_DDS_SYNCT=0
+# The gz x500 airframe sets MPC_THR_HOVER 0.60, but it really hovers at ~0.72 (PX4's hover
+# thrust estimate). The MPC uses MPC_THR_HOVER until that estimate is valid (and PX4's own
+# estimator starts from it), so a wrong value shows up as a takeoff overshoot.
+export PX4_PARAM_MPC_THR_HOVER=0.72
 
 # Render Gazebo on the NVIDIA GPU instead of the integrated one (WSLg / d3d12).
 export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA

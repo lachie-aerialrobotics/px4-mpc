@@ -54,15 +54,18 @@ def generate_launch_description():
       use_sim_time (default true): run every node on Gazebo's clock (bridged to /clock by
                            gz_clock_bridge). PX4 must then run with UXRCE_DDS_SYNCT=0, so it reads
                            message timestamps as its own (sim) clock; the launch scripts set that.
-      hover_thrust, use_hover_thrust_estimate, disturbance_time_constant, thrust_scale:
+      use_hover_thrust_estimate, disturbance_time_constant, thrust_scale:
                            passed to mpc_quadrotor (see its parameters). thrust_scale is for
-                           model-mismatch tests only.
+                           model-mismatch tests only. All its tunables (rate limits, thrust
+                           bounds, hover thrust, weights...) can also be changed live.
+      reconfigure (default = rviz): open rqt_reconfigure, with sliders for every MPC tunable
+                           (select /px4_mpc/mpc_quadrotor). Slider ranges come from PX4's
+                           parameters, read by the MPC node at startup.
     """
     rviz = LaunchConfiguration('rviz')
     use_sim_time = LaunchConfiguration('use_sim_time')
     sim_time = {'use_sim_time': use_sim_time}
     mpc_params = {
-        'hover_thrust': ParameterValue(LaunchConfiguration('hover_thrust'), value_type=float),
         'use_hover_thrust_estimate': ParameterValue(
             LaunchConfiguration('use_hover_thrust_estimate'), value_type=bool),
         'disturbance_time_constant': ParameterValue(
@@ -73,7 +76,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('use_sim_time', default_value='true'),
-        DeclareLaunchArgument('hover_thrust', default_value='0.73'),
+        DeclareLaunchArgument('reconfigure', default_value=rviz),
         DeclareLaunchArgument('use_hover_thrust_estimate', default_value='true'),
         DeclareLaunchArgument('disturbance_time_constant', default_value='1.0'),
         DeclareLaunchArgument('thrust_scale', default_value='1.0'),
@@ -121,5 +124,11 @@ def generate_launch_description():
             arguments=['-d', [os.path.join(get_package_share_directory('px4_mpc'), 'config.rviz')]],
             parameters=[sim_time],
             condition=IfCondition(rviz),
+        ),
+        Node(
+            package='rqt_reconfigure',
+            executable='rqt_reconfigure',
+            name='rqt_reconfigure',
+            condition=IfCondition(LaunchConfiguration('reconfigure')),
         ),
     ])

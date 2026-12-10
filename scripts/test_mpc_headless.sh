@@ -90,6 +90,7 @@ PIDS+=($!); disown
     cd "$PX4_BUILD/rootfs" || exit 1
     export PX4_SIM_MODEL=gz_x500 GZ_IP=127.0.0.1 HEADLESS=1
     export PX4_PARAM_UXRCE_DDS_SYNCT=0   # sim time: see launch_sim.sh
+    export PX4_PARAM_MPC_THR_HOVER=0.72  # x500 airframe says 0.60; see launch_sim.sh
     [ "$SPEED" != 1 ] && export PX4_SIM_SPEED_FACTOR="$SPEED"
     exec ../bin/px4 -d
 ) >"$LOG_DIR/px4.log" 2>&1 &
