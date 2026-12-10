@@ -40,6 +40,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from ament_index_python.packages import get_package_share_directory
 import os
 
@@ -53,14 +54,29 @@ def generate_launch_description():
       use_sim_time (default true): run every node on Gazebo's clock (bridged to /clock by
                            gz_clock_bridge). PX4 must then run with UXRCE_DDS_SYNCT=0, so it reads
                            message timestamps as its own (sim) clock; the launch scripts set that.
+      hover_thrust, use_hover_thrust_estimate, disturbance_time_constant, thrust_scale:
+                           passed to mpc_quadrotor (see its parameters). thrust_scale is for
+                           model-mismatch tests only.
     """
     rviz = LaunchConfiguration('rviz')
     use_sim_time = LaunchConfiguration('use_sim_time')
     sim_time = {'use_sim_time': use_sim_time}
+    mpc_params = {
+        'hover_thrust': ParameterValue(LaunchConfiguration('hover_thrust'), value_type=float),
+        'use_hover_thrust_estimate': ParameterValue(
+            LaunchConfiguration('use_hover_thrust_estimate'), value_type=bool),
+        'disturbance_time_constant': ParameterValue(
+            LaunchConfiguration('disturbance_time_constant'), value_type=float),
+        'thrust_scale': ParameterValue(LaunchConfiguration('thrust_scale'), value_type=float),
+    }
 
     return LaunchDescription([
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('use_sim_time', default_value='true'),
+        DeclareLaunchArgument('hover_thrust', default_value='0.73'),
+        DeclareLaunchArgument('use_hover_thrust_estimate', default_value='true'),
+        DeclareLaunchArgument('disturbance_time_constant', default_value='1.0'),
+        DeclareLaunchArgument('thrust_scale', default_value='1.0'),
         Node(
             package='px4_mpc',
             executable='gz_clock_bridge',
@@ -77,7 +93,7 @@ def generate_launch_description():
             name='mpc_quadrotor',
             output='screen',
             emulate_tty=True,
-            parameters=[sim_time],
+            parameters=[sim_time, mpc_params],
         ),
         Node(
             package='px4_mpc',

@@ -3,7 +3,7 @@
 # no QGroundControl and no windows. Auto-arms into Offboard, flies a setpoint sequence,
 # prints tracking metrics, and always tears everything down.
 #
-# Usage: test_mpc_headless.sh [--speed N] [--hold S] [--tol M] [--no-build]
+# Usage: test_mpc_headless.sh [--speed N] [--hold S] [--tol M] [--no-build] [--mpc-arg K:=V]...
 #   --speed N   simulation speed factor (PX4_SIM_SPEED_FACTOR), default 4. Everything runs on
 #               Gazebo's sim time, but nothing makes Gazebo wait for the MPC: if one MPC update
 #               takes longer than 20/N ms of wall time, it falls behind and controls less often.
@@ -13,16 +13,20 @@
 #   --hold S    seconds per setpoint (default 10; e.g. 6 for a quicker run)
 #   --tol M     pass tolerance in metres (default 0.3)
 #   --no-build  skip `make px4_sitl` (by default it runs and is a no-op if nothing changed)
+#   --mpc-arg K:=V  extra launch argument for mpc_quadrotor_launch.py (repeatable), e.g.
+#               --mpc-arg thrust_scale:=0.8 --mpc-arg disturbance_time_constant:=0
+#               (a model-mismatch run with the disturbance estimator off)
 # Exit code: 0 pass, 1 tracking fail, 2 setup/startup error.
 # Logs and the trajectory CSV go to ~/px4_ws/test_logs/<timestamp>/.
 
-SPEED=4; HOLD=10; TOL=0.3; BUILD=1
+SPEED=4; HOLD=10; TOL=0.3; BUILD=1; MPC_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --speed) SPEED="$2"; shift 2 ;;
         --hold) HOLD="$2"; shift 2 ;;
         --tol) TOL="$2"; shift 2 ;;
         --no-build) BUILD=0; shift ;;
+        --mpc-arg) MPC_ARGS+=("$2"); shift 2 ;;
         *) echo "unknown option: $1"; exit 2 ;;
     esac
 done
@@ -92,7 +96,7 @@ PIDS+=($!); disown
 PIDS+=($!); disown
 
 mkdir -p "$HOME/px4_ws/mpc_run"
-(cd "$HOME/px4_ws/mpc_run" && exec ros2 launch px4_mpc mpc_quadrotor_launch.py rviz:=false) >"$LOG_DIR/mpc.log" 2>&1 &
+(cd "$HOME/px4_ws/mpc_run" && exec ros2 launch px4_mpc mpc_quadrotor_launch.py rviz:=false "${MPC_ARGS[@]}") >"$LOG_DIR/mpc.log" 2>&1 &
 PIDS+=($!); disown
 
 # The x500 airframe sets NAV_DLL_ACT=2 (RTL on data-link loss), which also makes PX4 refuse to

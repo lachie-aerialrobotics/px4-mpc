@@ -91,6 +91,8 @@ RViz and the visualizer add load the headless test doesn't have; the user found 
 
 ```bash
 ~/px4_ws/src/px4-mpc/scripts/test_mpc_headless.sh            # [--speed N] [--hold S] [--tol M] [--no-build]
+# extra launch args for the MPC node (repeatable), e.g. a model-mismatch run, estimator off:
+~/px4_ws/src/px4-mpc/scripts/test_mpc_headless.sh --mpc-arg thrust_scale:=0.85 --mpc-arg disturbance_time_constant:=0
 ```
 
 No windows, no QGC, no RViz: PX4 runs as a daemon (`bin/px4 -d`) with Gazebo's server only.
@@ -112,6 +114,34 @@ settling ~2-3 s, overshoot < 0.12 m.
 - PX4 code changes are picked up (it runs `make px4_sitl` first, a no-op if unchanged); Python
   changes in px4_mpc need no rebuild (symlink install), except new executables in setup.py
   (`colcon build --symlink-install --packages-select px4_mpc`); the acados solver is regenerated each start.
+
+## Thrust model and offset-free MPC (added 2026-12-10)
+
+Goal (user): keep the vehicle-specific MPC parameters minimal; the aim is planning under complex
+constraints, not maximum flight performance, so predictions must match reality.
+
+- Model input is PX4's normalised thrust T in [0, 1] (sent as `-T`, no scale factor, no mass).
+  Thrust accel = `T g / T_hover`. Previously F in m/s^2 with mass 1, hover 0.73 in the model but a
+  separate `* 0.07` in the node (inconsistent with 0.73/9.81 = 0.0744).
+- acados runtime parameters `p = [T_hover, d_x, d_y, d_z]` (set on all nodes each solve, no
+  regeneration). `d` = constant unmodelled acceleration in the setpoint-yaw frame: `v_dot += d`.
+- `T_hover` comes from PX4's `mc_hover_thrust_estimator` via `/fmu/out/hover_thrust_estimate`
+  (added to `dds_topics.yaml` in PX4-Autopilot-AAM nmp_mpc), used when `valid`; parameter
+  `hover_thrust` (0.73) is the fallback. SITL x500 estimate: ~0.722 (airframe's MPC_THR_HOVER is 0.60).
+- `d` estimate (node, `update_disturbance`): low-pass (tau `disturbance_time_constant`, 1 s;
+  <= 0 disables) of `a_measured (EKF ax/ay/az) - a_model(last T sent, d=0)`, in ENU world,
+  clamped to +/- `disturbance_max` (3 m/s^2). Only updated in Offboard and off the ground; reset
+  to 0 when land_detector says landed/maybe_landed/ground_contact (ground reaction would look like d).
+- Thrust cost term is `T g/T_hover - (g - d_z)`, ref 0, weight 20 (same units as before). The
+  reference MUST be the equilibrium thrust including d: with any other reference the plan always
+  intends to throttle off later in the horizon, so the vehicle parks offset from the setpoint
+  (the original F -> 0 reference caused the +4..6 cm high offset; d with ref g left +4 cm).
+- `thrust_scale` (default 1, testing only) multiplies the thrust actually sent: a mismatch the
+  controller can't see (PX4's hover estimate sees the scaled thrust, so it doesn't absorb it).
+- mpc.log prints `T_hover`, `T`, `d_ENU` every 2 s (sim).
+- Results 2026-12-10 (x4): nominal PASS, vertical error at step ends within +/-1 cm (was +4..6 cm),
+  d_z ~ -0.07. thrust_scale 0.85 with d off: FAIL, sits 0.45 m low on every step. With d on: PASS,
+  d_z -1.81 (theory -1.74 + the -0.07 baseline), vertical within +/-1.5 cm, settle ~2.5 s.
 
 ## Yaw tracking (added 2026-12-10)
 

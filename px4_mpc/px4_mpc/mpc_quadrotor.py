@@ -53,6 +53,8 @@ from px4_msgs.msg import VehicleStatus
 from px4_msgs.msg import VehicleAttitude
 from px4_msgs.msg import VehicleLocalPosition
 from px4_msgs.msg import VehicleRatesSetpoint
+from px4_msgs.msg import HoverThrustEstimate
+from px4_msgs.msg import VehicleLandDetected
 
 from mpc_msgs.srv import SetPose
 
@@ -75,6 +77,15 @@ def quaternion_multiply(q1, q2):
                      w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
                      w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
                      w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2])
+
+
+def quaternion_to_rotation(q):
+    """3x3 rotation matrix of a (w, x, y, z) quaternion (body -> world)."""
+    w, x, y, z = q
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
 
 
 def vector2PoseMsg(frame_id, position, attitude):
@@ -118,6 +129,17 @@ class QuadrotorMPC(Node):
             self.vehicle_local_position_callback,
             qos_profile)
 
+        self.hover_thrust_sub = self.create_subscription(
+            HoverThrustEstimate,
+            '/fmu/out/hover_thrust_estimate',
+            self.hover_thrust_callback,
+            qos_profile)
+        self.land_detected_sub = self.create_subscription(
+            VehicleLandDetected,
+            '/fmu/out/vehicle_land_detected',
+            self.land_detected_callback,
+            qos_profile)
+
         self.set_pose_srv = self.create_service(SetPose, '/set_pose', self.add_set_pos_callback)
 
         self.publisher_offboard_mode = self.create_publisher(OffboardControlMode, '/fmu/in/offboard_control_mode', qos_profile)
@@ -134,20 +156,42 @@ class QuadrotorMPC(Node):
         # Create Quadrotor and controller objects
         self.model = MultirotorRateModel()
 
-        # Create MPC Solver
-        MPC_HORIZON = 15
+        # Parameters. The MPC deliberately has very few vehicle-specific ones:
+        #   hover_thrust               nominal normalised hover thrust, used until PX4's estimate
+        #                              is valid (or always, if use_hover_thrust_estimate is false)
+        #   use_hover_thrust_estimate  take the hover thrust from PX4's online estimator
+        #   disturbance_time_constant  [s] low-pass time constant of the disturbance estimate
+        #                              (offset-free MPC); <= 0 disables it
+        #   disturbance_max            [m/s^2] clamp on each disturbance component
+        #   thrust_scale               TESTING ONLY: multiplies the thrust actually sent, to
+        #                              emulate a model mismatch the controller doesn't know about
+        self.declare_parameter('hover_thrust', self.model.hover_thrust)
+        self.declare_parameter('use_hover_thrust_estimate', True)
+        self.declare_parameter('disturbance_time_constant', 1.0)
+        self.declare_parameter('disturbance_max', 3.0)
+        self.declare_parameter('thrust_scale', 1.0)
+        self.hover_thrust = float(self.get_parameter('hover_thrust').value)
+        self.use_hover_thrust_estimate = bool(self.get_parameter('use_hover_thrust_estimate').value)
+        self.disturbance_tau = float(self.get_parameter('disturbance_time_constant').value)
+        self.disturbance_max = float(self.get_parameter('disturbance_max').value)
+        self.thrust_scale = float(self.get_parameter('thrust_scale').value)
+        self.get_logger().info(
+            f'hover_thrust {self.hover_thrust} (PX4 estimate: {self.use_hover_thrust_estimate}), '
+            f'disturbance tau {self.disturbance_tau} s, thrust_scale {self.thrust_scale}')
 
         # Spawn Controller
         self.mpc = MultirotorRateMPC(self.model)
-        # self.ctl = SetpointMPC(model=self.quad,
-        #                 dynamics=self.quad.model,
-        #                 param='P1',
-        #                 N=MPC_HORIZON,
-        #                 ulb=ulb, uub=uub, xlb=xlb, xub=xub)
 
         self.vehicle_attitude = np.array([1.0, 0.0, 0.0, 0.0])
         self.vehicle_local_position = np.array([0.0, 0.0, 0.0])
         self.vehicle_local_velocity = np.array([0.0, 0.0, 0.0])
+        self.vehicle_local_acceleration = np.array([0.0, 0.0, 0.0])  # ENU, from PX4's EKF
+        self.landed = True
+        # Disturbance estimate: constant acceleration (ENU world, m/s^2) the model is missing.
+        self.disturbance = np.zeros(3)
+        self.last_thrust = None    # normalised thrust of the last command sent (model's view)
+        self.last_update_time = None
+        self.last_status_log = 0.0
         self.setpoint_position = np.array([0.0, 0.0, 3.0])
         self.setpoint_yaw = 0.0  # rad, ENU (0 = facing east, counter-clockwise positive)
 
@@ -168,6 +212,43 @@ class QuadrotorMPC(Node):
         self.vehicle_local_velocity[0] = msg.vy
         self.vehicle_local_velocity[1] = msg.vx
         self.vehicle_local_velocity[2] = -msg.vz
+        self.vehicle_local_acceleration[0] = msg.ay
+        self.vehicle_local_acceleration[1] = msg.ax
+        self.vehicle_local_acceleration[2] = -msg.az
+
+    def hover_thrust_callback(self, msg):
+        if self.use_hover_thrust_estimate and msg.valid and 0.05 < msg.hover_thrust < 0.95:
+            self.hover_thrust = float(msg.hover_thrust)
+
+    def land_detected_callback(self, msg):
+        self.landed = bool(msg.landed or msg.maybe_landed or msg.ground_contact)
+
+    def update_disturbance(self):
+        """Offset-free MPC: low-pass the gap between the measured acceleration and the model's.
+
+        The model says a = R(q) [0, 0, T g / T_hover] + g + d. With d = 0 and the thrust last
+        sent, the residual a_measured - a_model is whatever the model is missing (thrust or mass
+        error, wind, drag), and its low-passed value is the estimate of d. Only updated in
+        flight under MPC control: on the ground the ground reaction would look like a huge d.
+        """
+        now = self.get_clock().now().nanoseconds * 1e-9
+        dt = None if self.last_update_time is None else now - self.last_update_time
+        self.last_update_time = now
+
+        if self.landed:
+            self.disturbance[:] = 0.0
+            return
+        if (self.disturbance_tau <= 0.0 or self.last_thrust is None or dt is None
+                or self.nav_state != VehicleStatus.NAVIGATION_STATE_OFFBOARD or not 0.0 < dt < 0.5):
+            return
+
+        R = quaternion_to_rotation(self.vehicle_attitude)
+        thrust_accel = self.last_thrust * self.model.g / self.hover_thrust
+        a_model = R @ np.array([0.0, 0.0, thrust_accel]) + np.array([0.0, 0.0, -self.model.g])
+        residual = self.vehicle_local_acceleration - a_model
+        alpha = min(1.0, dt / self.disturbance_tau)
+        self.disturbance += alpha * (residual - self.disturbance)
+        np.clip(self.disturbance, -self.disturbance_max, self.disturbance_max, out=self.disturbance)
 
     def vehicle_status_callback(self, msg):
         # print("NAV_STATUS: ", msg.nav_state)
@@ -227,6 +308,10 @@ class QuadrotorMPC(Node):
 
         x0 = np.concatenate([error_position, velocity, attitude]).reshape(10, 1)
 
+        # Model parameters: hover thrust, and the disturbance rotated into the setpoint frame.
+        self.update_disturbance()
+        self.mpc.set_params(self.hover_thrust, R_ref.T @ self.disturbance)
+
         u_pred, x_pred = self.mpc.solve(x0)
 
         predicted_path_msg = Path()
@@ -240,9 +325,20 @@ class QuadrotorMPC(Node):
         self.publish_reference(self.reference_pub, self.setpoint_position, self.setpoint_yaw)
 
         thrust_rates = u_pred[0, :]
-        # Hover thrust = 0.73
-        thrust_command = -(thrust_rates[0] * 0.07 + 0.0)
+        # The model's thrust is already PX4's normalised thrust; body z is up (FLU) in the model
+        # and down (FRD) in PX4, hence the sign. thrust_scale is 1 except in mismatch tests.
+        thrust_command = -float(np.clip(thrust_rates[0] * self.thrust_scale, 0.0, 1.0))
+
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if now - self.last_status_log >= 2.0:
+            self.last_status_log = now
+            d = self.disturbance
+            self.get_logger().info(
+                f'T_hover {self.hover_thrust:.3f}  T {thrust_rates[0]:.3f}  '
+                f'd_ENU [{d[0]:+.3f} {d[1]:+.3f} {d[2]:+.3f}] m/s^2')
+
         if self.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
+            self.last_thrust = float(thrust_rates[0])
             setpoint_msg = VehicleRatesSetpoint()
             setpoint_msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
             setpoint_msg.roll = float(thrust_rates[1])

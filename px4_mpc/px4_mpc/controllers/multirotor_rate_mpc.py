@@ -44,7 +44,10 @@ class MultirotorRateMPC():
 
         self.x0 = np.array([0.01, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0])
 
-        self.ocp_solver, self.integrator = self.setup(self.x0, self.N , self.Tf)
+        # Runtime parameters [T_hover, d_x, d_y, d_z]; see MultirotorRateModel.
+        self.params = np.array([model.hover_thrust, 0.0, 0.0, 0.0])
+
+        self.ocp_solver = self.setup(self.x0, self.N , self.Tf)
 
     def setup(self, x0, N_horizon, Tf):
         # create ocp object to formulate the OCP
@@ -52,7 +55,7 @@ class MultirotorRateMPC():
 
         # set model
         model = self.model.get_acados_model()
-        Fmax = self.model.max_thrust
+        Tmax = self.model.max_thrust
         wmax = self.model.max_rate
 
         ocp.model = model
@@ -97,7 +100,9 @@ class MultirotorRateMPC():
         ocp.cost.W_e = scipy.linalg.block_diag(Q_e)
 
 
-        ocp.model.cost_y_expr = cs.vertcat(model.x, model.u)
+        # y = [x, thrust acceleration above hover (m/s^2), body rates]. The thrust term has
+        # reference 0, i.e. it pulls thrust towards hover, not towards zero thrust as before.
+        ocp.model.cost_y_expr = cs.vertcat(model.x, self.model.thrust_excess_expr, model.u[1:])
         ocp.model.cost_y_expr_e = model.x
         ocp.cost.yref  = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
         ocp.cost.yref_e = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
@@ -105,10 +110,11 @@ class MultirotorRateMPC():
         # set constraints
         wmax_yaw = self.model.max_yaw_rate
         ocp.constraints.lbu = np.array([0.0, -wmax, -wmax, -wmax_yaw])
-        ocp.constraints.ubu = np.array([+Fmax,  wmax, wmax, wmax_yaw])
+        ocp.constraints.ubu = np.array([+Tmax,  wmax, wmax, wmax_yaw])
         ocp.constraints.idxbu = np.array([0, 1, 2, 3])
 
         ocp.constraints.x0 = x0
+        ocp.parameter_values = self.params
 
         # set options
         ocp.solver_options.qp_solver = 'PARTIAL_CONDENSING_HPIPM' # FULL_CONDENSING_QPOASES
@@ -131,10 +137,17 @@ class MultirotorRateMPC():
         ocp.solver_options.tf = Tf
 
         ocp_solver = AcadosOcpSolver(ocp, json_file = 'acados_ocp.json')
-        # create an integrator with the same settings as used in the OCP solver.
-        acados_integrator = AcadosSimSolver(ocp, json_file = 'acados_ocp.json')
+        # (The upstream code also built an AcadosSimSolver here; it was never used.)
 
-        return ocp_solver, acados_integrator
+        return ocp_solver
+
+    def set_params(self, hover_thrust, disturbance):
+        """Set the runtime parameters on every shooting node."""
+        params = np.array([hover_thrust, disturbance[0], disturbance[1], disturbance[2]])
+        self.params = params
+        for i in range(self.N + 1):
+            self.ocp_solver.set(i, "p", params)
+
     def solve(self, x0, verbose=False):
 
         # preparation phase
