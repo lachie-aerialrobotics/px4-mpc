@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Fully headless MPC test: PX4 SITL + Gazebo server (no GUI), XRCE agent, MPC node (no RViz),
+# no QGroundControl and no windows. Auto-arms into Offboard, flies a setpoint sequence,
+# prints tracking metrics, and always tears everything down.
+#
+# Usage: test_mpc_headless.sh [--speed N] [--hold S] [--tol M] [--no-build]
+#   --speed N   EXPERIMENTAL, does not work yet: simulation speed factor (PX4_SIM_SPEED_FACTOR).
+#               At 2x PX4 took off, then lost Offboard and landed: the XRCE timesync stamps
+#               ROS messages with wall-clock time while PX4's clock runs N times faster, so PX4
+#               treats the MPC's setpoints as stale. Needs the ROS side on sim time (/clock,
+#               use_sim_time) to work. Default 1 (real time).
+#   --hold S    seconds per setpoint (default 10; e.g. 6 for a quicker run)
+#   --tol M     pass tolerance in metres (default 0.3)
+#   --no-build  skip `make px4_sitl` (by default it runs and is a no-op if nothing changed)
+# Exit code: 0 pass, 1 tracking fail, 2 setup/startup error.
+# Logs and the trajectory CSV go to ~/px4_ws/test_logs/<timestamp>/.
+
+SPEED=1; HOLD=10; TOL=0.3; BUILD=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --speed) SPEED="$2"; shift 2 ;;
+        --hold) HOLD="$2"; shift 2 ;;
+        --tol) TOL="$2"; shift 2 ;;
+        --no-build) BUILD=0; shift ;;
+        *) echo "unknown option: $1"; exit 2 ;;
+    esac
+done
+
+if [ "$SPEED" != 1 ]; then
+    echo "WARNING: --speed $SPEED is experimental and currently fails (PX4 drops out of Offboard); see the header."
+fi
+
+SCRIPTS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+PX4_DIR="$HOME/px4_ws/PX4-Autopilot-AAM"
+PX4_BUILD="$PX4_DIR/build/px4_sitl_default"
+LOG_DIR="$HOME/px4_ws/test_logs/$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$LOG_DIR"
+log() { echo "[test $(date +%H:%M:%S)] $*"; }
+
+if pgrep -x px4 >/dev/null || pgrep -f "[g]z sim" >/dev/null || pgrep -f "[M]icroXRCEAgent" >/dev/null; then
+    log "a sim, Gazebo or XRCE agent is already running: stop it first (stop_mpc_demo.sh)"
+    exit 2
+fi
+
+source /opt/ros/humble/setup.bash
+source "$HOME/px4_ws/install/setup.bash"
+export ACADOS_SOURCE_DIR="$HOME/acados"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HOME/acados/lib"
+
+PIDS=()
+cleanup() {
+    log "cleaning up"
+    # Restore the airframe default (PX4 SITL saves params across runs; see NAV_DLL_ACT below).
+    [ -S /tmp/px4-sock-0 ] && "$PX4_BUILD/bin/px4-param" reset NAV_DLL_ACT >/dev/null 2>&1
+    for pid in "${PIDS[@]}"; do kill -TERM "$pid" 2>/dev/null; done
+    "$PX4_BUILD/bin/px4-shutdown" >/dev/null 2>&1
+    for _ in 1 2 3 4 5; do
+        alive=0; for pid in "${PIDS[@]}"; do kill -0 "$pid" 2>/dev/null && alive=1; done
+        [ $alive = 0 ] && break; sleep 1
+    done
+    for pid in "${PIDS[@]}"; do kill -9 "$pid" 2>/dev/null; done
+    pkill -f "[m]pc_quadrotor" 2>/dev/null
+    pkill -x px4 2>/dev/null
+    pkill -f "^gz sim .*$PX4_DIR" 2>/dev/null
+    # Wait for slow exits (Gazebo server, MPC node) so a back-to-back run starts clean.
+    for _ in $(seq 1 10); do
+        pgrep -f "[m]pc_quadrotor|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" >/dev/null || break
+        sleep 1
+    done
+    pkill -9 -f "[m]pc_quadrotor|[g]z sim .*$PX4_DIR|[M]icroXRCEAgent" 2>/dev/null
+    rm -f /tmp/px4-sock-* /tmp/px4_lock-*
+}
+trap cleanup EXIT
+
+T0=$SECONDS
+if [ $BUILD = 1 ]; then
+    log "building PX4 SITL (no-op if unchanged)"
+    (cd "$PX4_DIR" && make px4_sitl >"$LOG_DIR/build.log" 2>&1) || { log "PX4 build failed: $LOG_DIR/build.log"; exit 2; }
+fi
+rm -f /tmp/px4-sock-* /tmp/px4_lock-*
+
+log "starting XRCE agent, PX4 + headless Gazebo (speed x$SPEED), MPC node"
+"$HOME/.local/bin/MicroXRCEAgent" udp4 -p 8888 >"$LOG_DIR/agent.log" 2>&1 &
+PIDS+=($!); disown
+
+# Run the px4 binary directly in daemon mode (-d: no pxh shell), as `make px4_sitl gz_x500` would.
+(
+    cd "$PX4_BUILD/rootfs" || exit 1
+    export PX4_SIM_MODEL=gz_x500 GZ_IP=127.0.0.1 HEADLESS=1
+    [ "$SPEED" != 1 ] && export PX4_SIM_SPEED_FACTOR="$SPEED"
+    exec ../bin/px4 -d
+) >"$LOG_DIR/px4.log" 2>&1 &
+PIDS+=($!); disown
+
+mkdir -p "$HOME/px4_ws/mpc_run"
+(cd "$HOME/px4_ws/mpc_run" && exec ros2 run px4_mpc mpc_quadrotor) >"$LOG_DIR/mpc.log" 2>&1 &
+PIDS+=($!); disown
+
+# The x500 airframe sets NAV_DLL_ACT=2 (RTL on data-link loss), which also makes PX4 refuse to
+# arm without a ground station. There is no QGC here, so disable it for this run (reset on exit).
+for _ in $(seq 1 60); do [ -S /tmp/px4-sock-0 ] && break; sleep 1; done
+sleep 2
+"$PX4_BUILD/bin/px4-param" set NAV_DLL_ACT 0 >/dev/null 2>&1
+
+# Start the test driver first: it waits for arming, so it also measures the takeoff.
+python3 "$SCRIPTS/mpc_tracking_test.py" --hold "$HOLD" --tol "$TOL" --speed "$SPEED" \
+    --csv "$LOG_DIR/trajectory.csv" >"$LOG_DIR/result.txt" 2>&1 &
+TEST_PID=$!
+
+if ! "$SCRIPTS/auto_fly.sh" 180 >"$LOG_DIR/auto_fly.log" 2>&1; then
+    kill "$TEST_PID" 2>/dev/null
+    log "could not get airborne: $(tail -1 "$LOG_DIR/auto_fly.log")"
+    log "logs: $LOG_DIR"
+    grep -h -i -E "error|preflight fail|exception" "$LOG_DIR/px4.log" "$LOG_DIR/mpc.log" 2>/dev/null | tail -8
+    exit 2
+fi
+log "armed + Offboard after $((SECONDS - T0)) s; flying setpoint sequence"
+
+wait "$TEST_PID"
+status=$?
+cat "$LOG_DIR/result.txt"
+
+if pgrep -f "[m]pc_quadrotor" >/dev/null; then :; else
+    log "WARNING: the MPC node exited during the test; see $LOG_DIR/mpc.log"
+fi
+log "total wall time $((SECONDS - T0)) s; logs: $LOG_DIR"
+exit $status

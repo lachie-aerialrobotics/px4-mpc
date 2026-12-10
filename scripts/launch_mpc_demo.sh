@@ -5,21 +5,39 @@
 #   MPC         MPC node + RViz (run_mpc.sh)
 # Stop everything with stop_mpc_demo.sh.
 #
-# Usage (from WSL): ~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh
-# Then in the Sim tab (pxh>): `commander takeoff`, wait for it to climb, then `commander mode offboard`
-# (or arm + switch to Offboard in QGC). The MPC only sends commands while PX4 is in Offboard mode.
+# Usage (from WSL): ~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh [--fly] [--gui]
+#   --fly  arm and switch to Offboard automatically once everything is ready, so the MPC takes
+#          off by itself (to ENU (0, 0, 3)). Progress is logged to ~/px4_ws/auto_fly.log.
+#   --gui  also show the Gazebo window (by default Gazebo is headless and RViz shows the vehicle).
+# Without --fly: arm + switch to Offboard yourself (QGC, or `commander mode offboard` then
+# `commander arm` at pxh>). The MPC only sends commands while PX4 is in Offboard mode.
+
+FLY=0; GUI=0
+for arg in "$@"; do
+    case "$arg" in
+        --fly) FLY=1 ;;
+        --gui) GUI=1 ;;
+        *) echo "unknown option: $arg"; exit 2 ;;
+    esac
+done
 
 SCRIPTS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 DISTRO="${WSL_DISTRO_NAME:-Ubuntu-22.04}"
 
+# Gazebo runs headless by default: RViz shows the vehicle, and two 3D windows over WSLg made
+# its Remote Desktop connection stop responding.
+SIM_ARGS=(--headless)
+[ $GUI = 1 ] && SIM_ARGS=()
+
 # Windows Terminal treats a standalone ";" argument as "next tab". Passed as its own
 # argument it reaches wt.exe intact; never embed ";" inside a tab's command.
 cd /mnt/c || exit 1
-# Gazebo runs headless: RViz shows the vehicle, and two 3D windows over WSLg made its
-# Remote Desktop connection stop responding. Pass --gui to get the Gazebo window too.
-SIM_ARGS=(--headless)
-[ "$1" = "--gui" ] && SIM_ARGS=()
-
 wt.exe -w new --title "Sim" wsl.exe -d "$DISTRO" -- "$SCRIPTS/launch_sim.sh" "${SIM_ARGS[@]}" \
     \; new-tab --title "XRCE Agent" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_xrce_agent.sh" \
     \; new-tab --title "MPC" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_mpc.sh"
+
+if [ $FLY = 1 ]; then
+    # Detached, so it keeps going after this launcher (or the terminal that ran it) exits.
+    setsid nohup "$SCRIPTS/auto_fly.sh" 180 >"$HOME/px4_ws/auto_fly.log" 2>&1 < /dev/null &
+    echo "auto-fly started: the MPC will take off once everything is ready (log: ~/px4_ws/auto_fly.log)"
+fi

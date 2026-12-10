@@ -71,16 +71,39 @@ Gotchas:
 ## MPC demo (working as of 2026-12-10)
 
 ```bash
-~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh        # [--gui] to also show the Gazebo window
+~/px4_ws/src/px4-mpc/scripts/launch_mpc_demo.sh --fly  # --fly: auto arm + Offboard; --gui: Gazebo window too
 ~/px4_ws/src/px4-mpc/scripts/stop_mpc_demo.sh
 ```
 
 Opens one Windows Terminal window with tabs **Sim** (`launch_sim.sh --headless`), **XRCE Agent**
 (`run_xrce_agent.sh`) and **MPC** (`run_mpc.sh`: `ros2 launch px4_mpc mpc_quadrotor_launch.py` + RViz).
 Gazebo runs headless by default: with both Gazebo and RViz open, WSLg reported
-"Remote Desktop is not responding". The MPC only commands PX4 in Offboard mode: arm and take off
-(QGC, or `commander takeoff` at `pxh>`), then switch to Offboard. Move the target with the RViz
+"Remote Desktop is not responding". The MPC only commands PX4 in Offboard mode: `--fly` runs
+`scripts/auto_fly.sh`, which waits for PX4, the MPC's offboard_control_mode stream and preflight
+checks, then switches to Offboard and arms; the MPC takes off by itself (~20 s after launch). Move the target with the RViz
 interactive marker (it calls `/set_pose`).
+
+## Headless test (use this to check MPC changes)
+
+```bash
+~/px4_ws/src/px4-mpc/scripts/test_mpc_headless.sh            # [--hold S] [--tol M] [--no-build]
+```
+
+No windows, no QGC, no RViz: PX4 runs as a daemon (`bin/px4 -d`) with Gazebo's server only.
+It auto-arms, flies takeoff + 4 setpoint steps (`scripts/mpc_tracking_test.py`), prints final
+error / settling time / overshoot / RMS per step, and tears everything down. Exit 0 = PASS,
+1 = tracking FAIL, 2 = setup error. ~67 s wall time (`--hold 6` is quicker). Logs and
+`trajectory.csv` go to `~/px4_ws/test_logs/<timestamp>/` (px4.log, mpc.log, agent.log, auto_fly.log).
+Baseline on 2026-12-10: PASS, final errors ~0.05-0.07 m, settling ~2-3 s, overshoot < 0.1 m.
+
+- Refuses to start if a sim / agent is already running: stop the demo first (`stop_mpc_demo.sh`).
+- Sets `NAV_DLL_ACT=0` for the run (the x500 airframe's 2 also blocks arming without a GCS) and
+  resets it on exit, since SITL saves parameters across runs.
+- Faster than real time does not work yet (`--speed` is experimental): at 2x PX4 lost Offboard and
+  landed, because the XRCE timesync stamps ROS messages with wall-clock time while PX4's clock runs
+  faster. Would need the ROS side on sim time (/clock bridge, use_sim_time).
+- PX4 code changes are picked up (it runs `make px4_sitl` first, a no-op if unchanged); Python
+  changes in px4_mpc need no rebuild (symlink install); the acados solver is regenerated each start.
 
 Fixes made for this firmware (`sim-fixes-ign`, PX4 >= 1.16):
 - PX4 publishes versioned topics with a suffix: the MPC subscribes `/fmu/out/vehicle_status_v1`
