@@ -507,3 +507,11 @@ Results:
   | 55% stick (1.4 m/s) | t90 0.95 s, overshoot 3–4 cm, hit point inside 100% (≤ 0.7 r) |
   | 35% stick (0.43 m/s) | tilt ≤ 5° |
   | Base regression | PASS |
+- **Gentler defaults** (user, same day: "easy to track a moving circle up to around 5 knots"):
+  - `precise_stick` 0.7, `precise_speed` 3 m/s, `blend_time` 2 s.
+  - β grows with the square of the stick beyond the precise zone.
+  - Results:
+    - 5 kn cruise (2.57 m/s, 68% stick, 12 s): hit point inside 100% (typically 0.05–0.3 r,
+      max 0.9 r), tilt ≤ 14°.
+    - 78% stick (4.3 m/s): inside 100%.
+    - Aggressive and full-speed runs: PASS (tilt 32° / 24°).

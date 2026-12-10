@@ -303,13 +303,15 @@ class GroundTarget(StickCarrot):
     @staticmethod
     def shape(m, m_p, v_p, v_max):
         """Stick magnitude m (0..1, after the deadband) -> (speed, beta_stick). Precise zone
-        m <= m_p: v_p (m / m_p)^2 (fine control near centre), beta 0. Beyond: linear to v_max at
-        full stick, beta 0 -> 1."""
+        m <= m_p: v_p (m / m_p)^2 (fine control near centre), beta 0. Beyond: speed linear to
+        v_max at full stick, beta quadratic 0 -> 1."""
         m = min(max(m, 0.0), 1.0)
         if m <= m_p:
             return v_p * (m / m_p) ** 2, 0.0
         b = (m - m_p) / max(1.0 - m_p, 1e-6)
-        return v_p + b * (max(v_max, v_p) - v_p), b
+        # beta ~ b^2: a gentle start just past the precise zone (a little extra stick to keep up
+        # with a moving target hardly loosens the circle).
+        return v_p + b * (max(v_max, v_p) - v_p), b * b
 
     def stick_targets(self, sticks, cfg):
         """As StickCarrot.stick_targets with shaped horizontal speed and yaw rate (shape())."""

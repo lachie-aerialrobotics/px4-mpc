@@ -185,16 +185,16 @@ class GroundTargetMPC(QuadrotorMPC):
                                   'ground_target: share of the tilt the circle allows (radius, '
                                   'height, line angle) that the stick reference may use to '
                                   'accelerate and yaw; limits joystick_max_accel'),
-            'precise_stick': (0.6, 0.1, 1.0,
+            'precise_stick': (0.7, 0.1, 1.0,
                               'ground_target: stick deflection (fraction, after the deadband) up '
                               'to which the circle is enforced (precise zone); beyond it the '
                               'controller blends towards the base joystick mode at full stick'),
-            'precise_speed': (2.0, 0.1, 10.0,
+            'precise_speed': (3.0, 0.1, 10.0,
                               'ground_target: circle speed [m/s] at the edge of the precise zone '
                               '(speed ~ stick^2 inside it, for fine control)'),
             'precise_yaw_rate': (0.3, 0.05, 2.0,
                                  'ground_target: yaw rate [rad/s] at the edge of the precise zone'),
-            'blend_time': (1.0, 0.1, 5.0,
+            'blend_time': (2.0, 0.1, 5.0,
                            'ground_target: time [s] for the aggressiveness to go from precise to '
                            'base joystick (and back); larger = gentler'),
             'target_fallback': (2.5, 1.0, 20.0,
