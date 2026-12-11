@@ -10,10 +10,10 @@ vehicle can't hit them.
     the surface. (Gazebo can't deform a static mesh, and its skeletal actors crashed Ogre.)
   - ellipsoid whales (update): one grey ellipsoid per whale, sunk so that its waterline ellipse
     is the whale's exposed back (the ellipse whale_sim uses for the masks);
-  - whale effects (update_meshes' effects): white water (a foam quad around the exposed back,
-    light or heavy) and blows (a spray column at the blowhole, in 3 stages that rise and thin out),
-    textured models from the whale_effects model, spawned when first needed and parked under the
-    sea floor when not shown, like the bend levels;
+  - whale effects (update_meshes' foams and puffs, from whale_effects.py): white water (foam
+    quads around the exposed back, one model per whale, level and boil phase) and blows (a pool
+    of spray puffs, one model per slot and level), textured from the whale_effects model; all
+    spawned in one create_multiple call the first time, then posed or parked under the sea floor;
   - subscribes /world/<w>/dynamic_pose/info (moving entities only, so small) for the vehicle
     model's true pose (Gazebo world = ENU), which whale_sim needs to project masks the way a
     real camera would: from the true pose, expressed in the EKF's (drifting) frame.
@@ -28,6 +28,8 @@ import re
 import threading
 import time
 
+from px4_mpc.whale_effects import FOAM_LEVELS, FOAM_PHASES, PUFF_GROW, PUFF_LEVELS
+
 # gz-msgs10's Python code needs the pure-Python protobuf backend with the newer protobuf in
 # ~/.local (see gz_clock_bridge.py). Must be set before anything imports protobuf.
 os.environ.setdefault('PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION', 'python')
@@ -36,6 +38,7 @@ try:
     from gz.transport13 import Node as GzNode, SubscribeOptions
     from gz.msgs10.boolean_pb2 import Boolean
     from gz.msgs10.entity_factory_pb2 import EntityFactory
+    from gz.msgs10.entity_factory_v_pb2 import EntityFactory_V
     from gz.msgs10.pose_v_pb2 import Pose_V
     HAVE_GZ = True
 except Exception:  # ImportError, or protobuf version trouble
@@ -66,11 +69,11 @@ WHALE_SDF = """<?xml version="1.0"?>
 </sdf>"""
 
 
-# White water and blows (whale_effects model; see its generate.py). Gazebo uses texture alpha as
-# a cutout, so both are dithered clumps; the slight self-glow keeps them white like real foam.
-FOAM_SDF = """<?xml version="1.0"?>
-<sdf version="1.9">
-  <model name="{name}">
+# White water and blows (whale_effects model; see its generate.py and whale_effects.py). Gazebo
+# uses texture alpha as a cutout, so both are dithered clumps; the slight self-glow keeps them
+# white like real foam.
+SDF_WRAP = '<?xml version="1.0"?>\n<sdf version="1.9">\n  {}\n</sdf>'
+FOAM_SDF = """<model name="{name}">
     <static>true</static>
     <pose>0 0 -100 0 0 0</pose>
     <link name="l">
@@ -78,32 +81,26 @@ FOAM_SDF = """<?xml version="1.0"?>
         <cast_shadows>false</cast_shadows>
         <geometry><mesh><uri>model://whale_effects/meshes/foam.obj</uri><scale>{s:.4f} {s:.4f} 1</scale></mesh></geometry>
         <material><diffuse>1 1 1 1</diffuse><ambient>1 1 1 1</ambient><emissive>0.5 0.5 0.5 1</emissive>
-          <pbr><metal><albedo_map>model://whale_effects/materials/textures/foam_{kind}.png</albedo_map>
+          <pbr><metal><albedo_map>model://whale_effects/materials/textures/foam_{k}_{p}.png</albedo_map>
             <roughness>0.9</roughness></metal></pbr></material>
       </visual>
     </link>
-  </model>
-</sdf>"""
-BLOW_SDF = """<?xml version="1.0"?>
-<sdf version="1.9">
-  <model name="{name}">
+  </model>"""
+PUFF_SDF = """<model name="{name}">
     <static>true</static>
     <pose>0 0 -100 0 0 0</pose>
     <link name="l">
-      <visual name="blow">
+      <visual name="puff">
         <cast_shadows>false</cast_shadows>
-        <transparency>{tr:.2f}</transparency>
-        <geometry><mesh><uri>model://whale_effects/meshes/blow.obj</uri><scale>{s:.4f} {s:.4f} {s:.4f}</scale></mesh></geometry>
+        <transparency>0.2</transparency>
+        <geometry><mesh><uri>model://whale_effects/meshes/puff.obj</uri><scale>{s:.3f} {s:.3f} {s:.3f}</scale></mesh></geometry>
         <material><diffuse>1 1 1 1</diffuse><ambient>1 1 1 1</ambient><emissive>0.45 0.45 0.45 1</emissive>
           <double_sided>true</double_sided>
-          <pbr><metal><albedo_map>model://whale_effects/materials/textures/blow.png</albedo_map>
+          <pbr><metal><albedo_map>model://whale_effects/materials/textures/puff_{k}.png</albedo_map>
             <roughness>1</roughness></metal></pbr></material>
       </visual>
     </link>
-  </model>
-</sdf>"""
-# blow stages: (transparency, lift [m], size factor): dense column, then rising and thinning out
-BLOW_STAGES = ((0.3, 0.0, 1.0), (0.55, 0.9, 1.15), (0.78, 1.8, 1.3))
+  </model>"""
 
 MESH_SDF = """<?xml version="1.0"?>
 <sdf version="1.9">
@@ -136,8 +133,8 @@ class GzWhales:
         self.meshes = []      # bend level -> OBJ path (mesh whales)
         self.shown = {}       # whale index -> bend level currently posed
         self.levels = {}      # whale index -> set of spawned bend levels
-        self.fx_spawned = set()  # effect model names
-        self.fx_shown = {}       # whale index -> set of effect model names currently posed
+        self.fx_ready = False
+        self.fx_shown = {}       # ('foam', whale) / ('puff', slot) -> model name currently posed
 
     @property
     def available(self):
@@ -241,18 +238,33 @@ class GzWhales:
         self.levels.setdefault(i, set()).add(k)
         self.spawned.add(i)
 
-    def _spawn_fx(self, name, sdf):
-        req = EntityFactory()
-        req.sdf = sdf
-        req.name = name
-        req.allow_renaming = False
-        self.node.request(f'/world/{self.world}/create', req, EntityFactory, Boolean, 2000)
-        self.fx_spawned.add(name)
+    def _spawn_fx(self, scales, puff_sizes):
+        """All effect models, parked, in one call: foam_<whale>_<level>_<phase> and
+        puff_<slot>_<level>."""
+        req = EntityFactory_V()
+        for i, scale in enumerate(scales):
+            for k in range(1, FOAM_LEVELS + 1):
+                for p in range(FOAM_PHASES):
+                    f = req.data.add()
+                    f.name = f'foam_{i}_{k}_{p}'
+                    f.sdf = SDF_WRAP.format(FOAM_SDF.format(name=f.name, s=scale, k=k, p=p))
+                    f.allow_renaming = False
+        for j, size in enumerate(puff_sizes):
+            for k in range(PUFF_LEVELS):
+                f = req.data.add()
+                f.name = f'puff_{j}_{k}'
+                f.sdf = SDF_WRAP.format(PUFF_SDF.format(name=f.name, s=size * PUFF_GROW[k], k=k))
+                f.allow_renaming = False
+        ok, _ = self.node.request(f'/world/{self.world}/create_multiple', req, EntityFactory_V,
+                                  Boolean, 5000)
+        self._info(f'whale effects: {len(req.data)} models spawned' if ok else
+                   'whale effects: spawning failed, none shown')
+        self.fx_ready = True
 
-    def update_meshes(self, whales, effects=None):
+    def update_meshes(self, whales, foams=None, puffs=None, puff_sizes=None):
         """whales: list of (x, y, z, yaw, pitch, bend level, scale), Gazebo world frame.
-        effects (optional, per whale): (foam, blow): foam None | 'light' | 'heavy', posed at the
-        whale's x, y, yaw on the water; blow None | (stage 0..2, x, y, z, size) at the blowhole."""
+        Effects (whale_effects.py), optional: foams, per whale None | (x, y, yaw, level, phase);
+        puffs, per pool slot None | (x, y, z, level); puff_sizes, per slot (fixed)."""
         if not self.meshes or not self.connect():
             return
         req = Pose_V()
@@ -273,25 +285,18 @@ class GzWhales:
             if old is not None and old != k:
                 add(f'whale_{i}_{old:02d}', x, y, -100.0, yaw, 0.0)
             self.shown[i] = k
-        for i, fx in enumerate(effects or ()):
-            x, y, _, yaw, _, _, scale = whales[i]
-            foam, blow = fx
-            show = set()
-            if foam:
-                name = f'foam_{i}_{foam}'
-                if name not in self.fx_spawned:
-                    self._spawn_fx(name, FOAM_SDF.format(name=name, s=scale, kind=foam))
-                add(name, x, y, 0.03, yaw, 0.0)
-                show.add(name)
-            if blow:
-                stage, bx, by, bz, size = blow
-                name = f'blow_{i}_{stage}'
-                tr, lift, grow = BLOW_STAGES[stage]
-                if name not in self.fx_spawned:
-                    self._spawn_fx(name, BLOW_SDF.format(name=name, s=size * grow, tr=tr))
-                add(name, bx, by, bz + lift, 0.0, 0.0)
-                show.add(name)
-            for name in self.fx_shown.get(i, set()) - show:
-                add(name, x, y, -100.0, 0.0, 0.0)
-            self.fx_shown[i] = show
+        if foams is not None and puffs is not None:
+            if not self.fx_ready:
+                self._spawn_fx([w[6] for w in whales], puff_sizes)
+            items = [(('foam', i), None if f is None else
+                      (f'foam_{i}_{f[3]}_{f[4]}', f[0], f[1], 0.03, f[2])) for i, f in enumerate(foams)]
+            items += [(('puff', j), None if q is None else (f'puff_{j}_{q[3]}', q[0], q[1], q[2], 0.0))
+                      for j, q in enumerate(puffs)]
+            for key, show in items:
+                old = self.fx_shown.get(key)
+                if show is not None:
+                    add(show[0], show[1], show[2], show[3], show[4], 0.0)
+                if old is not None and (show is None or old != show[0]):
+                    add(old, 0.0, 0.0, -100.0, 0.0, 0.0)
+                self.fx_shown[key] = None if show is None else show[0]
         self.node.request(f'/world/{self.world}/set_pose_vector', req, Pose_V, Boolean, 200)

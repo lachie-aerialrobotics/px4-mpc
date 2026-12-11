@@ -34,7 +34,8 @@ the ground-target MPC), horizontal field of view camera_hfov_deg, aspect camera_
 
 Gazebo (gz_whales.py, parameter gazebo, default on): the whales are also shown in Gazebo, as the
 same posed meshes (or grey ellipsoids for 'ellipse'), with white water around surfaced whales and
-blows at each breath (parameter effects, default on; mesh whales only; not in the masks); the sea world, PX4_GZ_WORLD=sea, gives
+blows at each breath (whale_effects.py; parameter effects, default on; mesh whales only; not in
+the masks; wind_speed / wind_dir_deg (towards, ENU) set the blows' lean and the foam's drift); the sea world, PX4_GZ_WORLD=sea, gives
 them a water surface. The whales then live in
 the Gazebo world frame, and with the vehicle's true pose from Gazebo the masks are projected the
 way the real system's would be: the true camera sees the true whales, and the mask is placed with
@@ -70,6 +71,7 @@ from px4_msgs.msg import VehicleAttitude, VehicleLocalPosition
 from px4_mpc.mpc_quadrotor import quaternion_to_rotation
 from px4_mpc.gz_whales import GzWhales
 from px4_mpc.whale_mesh import WhaleMesh
+from px4_mpc.whale_effects import FOAM_CRUISE, Blows, Foam
 
 DEFAULT_MODEL = os.path.expanduser(
     '~/px4_ws/PX4-Autopilot-AAM/Tools/simulation/gz/models/blue_whale/meshes/blue_whale.glb')
@@ -100,23 +102,29 @@ class Surfacing:
         sink = 6.0 * self.k * _ease((s - 0.35) / 0.65) ** 2
         return self.cruise + hump - sink, 0.6 * _ease(s), -0.9 * math.sin(math.pi * s)
 
-    def effects(self, t):
-        """(foam, blow stage) at sim time t, for Gazebo: foam None | 'light' | 'heavy' (heavy while
-        breathing, rounding into a dive and breaking the surface on the rise); blow stage None or
-        0..2 over a breath (the blow appears as the blowhole clears, then rises and thins out)."""
+    def foam_target(self, t):
+        """White water wanted around the whale at sim time t, 0..1 (whale_effects.Foam): some
+        while cruising with the back out, building up over a breath, full while it humps into a
+        dive (then 0: the foam stays behind as the fluke print) and as it breaks the surface."""
         if self.t0 is None:
-            return None, None
+            return 0.0
         if self.state == 'surface':
             if self.breath is None:
-                return 'light', None
-            s = (t - self.breath) / self.BREATH
-            stage = None if s < 0.12 else 0 if s < 0.4 else 1 if s < 0.7 else 2 if s < 1.0 else None
-            return 'heavy', stage
+                return FOAM_CRUISE
+            s = min((t - self.breath) / self.BREATH, 1.0)
+            return FOAM_CRUISE + (1.0 - FOAM_CRUISE) * math.sin(math.pi * s)
         if self.state == 'round':
-            return ('heavy' if (t - self.t0) / self.ROUND < 0.55 else None), None
+            return 1.0 if (t - self.t0) / self.ROUND < 0.7 else 0.0
         if self.state == 'rise':
-            return ('heavy' if (t - self.t0) / self.RISE > 0.75 else None), None
-        return None, None
+            return min(max(((t - self.t0) / self.RISE - 0.75) / 0.25, 0.0), 1.0)
+        return 0.0
+
+    def blow_age(self, t):
+        """s since this breath's blow started (as the blowhole clears), or None."""
+        if self.state != 'surface' or self.breath is None or self.t0 is None:
+            return None
+        age = t - self.breath - 0.12 * self.BREATH
+        return age if age >= 0.0 else None
 
     def update(self, t):
         """(z, pitch, bend) at sim time t."""
@@ -277,7 +285,8 @@ class WhaleSim(Node):
             'gazebo': True, 'gazebo_rate': 20.0, 'gz_world': '', 'gz_model': 'auto',
             'whale_shape': 'auto', 'whale_model': DEFAULT_MODEL, 'whale_length': 9.0,
             'bend_levels': 17, 'cruise_depth': 0.65, 'dives': True, 'visible_depth': 1.5,
-            'effects': True,
+            'effects': True, 'wind_speed': 2.0, 'wind_dir_deg': 30.0, 'blow_puffs': 14,
+            'puff_slots': 32,
             'surface_time_min': 40.0, 'surface_time_max': 120.0,
             'dive_time_min': 15.0, 'dive_time_max': 40.0, 'breath_interval': 12.0,
         }
@@ -328,6 +337,12 @@ class WhaleSim(Node):
         self.marker_pub = self.create_publisher(MarkerArray, '/whale_sim/markers', 10)
         self.truth_pub = self.create_publisher(PoseArray, '/whale_sim/truth', 10)
         self.last_t = None
+        wind = math.radians(P['wind_dir_deg'])  # direction the wind blows towards (ENU)
+        self.foam = [Foam(i) for i in range(len(self.whales))]
+        self.blows = Blows(np.random.default_rng(int(P['seed']) + 7), int(P['puff_slots']),
+                           int(P['blow_puffs']),
+                           (P['wind_speed'] * math.cos(wind), P['wind_speed'] * math.sin(wind)))
+        self.fx_t = None
         self.create_timer(1.0 / P['rate'], self.step)
         self.gz = None
         if P['gazebo']:
@@ -365,17 +380,23 @@ class WhaleSim(Node):
             # it: wait until the vehicle is flying (or 30 s), by which time the window is up.
             if not self.gz.spawned and t < 30.0 and (self.position is None or self.position[2] < 1.0):
                 return
-            effects = []
-            for (x, y), w in zip(poses, self.whales):
-                foam, stage = w.surfacing.effects(t) if self.cfg['effects'] else (None, None)
-                blow = None
-                if stage is not None:  # blowhole: ~22 % of the length ahead of the centre
-                    d = 0.22 * self.cfg['whale_length'] * w.scale
-                    blow = (stage, x + d * math.cos(w.heading), y + d * math.sin(w.heading), 0.1,
-                            0.55 + 0.3 * w.scale)  # column ~8-10 m tall
-                effects.append((foam, blow))
+            foams = puffs = None
+            if self.cfg['effects']:
+                dt = min(max(t - self.fx_t, 0.0), 0.2) if self.fx_t is not None else 0.0
+                self.fx_t = t
+                foams = []
+                for i, ((x, y), w) in enumerate(zip(poses, self.whales)):
+                    foams.append(self.foam[i].step(t, dt, w.surfacing.foam_target(t), x, y,
+                                                   w.heading, self.blows.wind))
+                    age = w.surfacing.blow_age(t)
+                    if age is not None:  # blowhole: ~22 % of the length ahead of the centre
+                        d = 0.22 * self.cfg['whale_length'] * w.scale
+                        self.blows.spray(i, age, dt, x + d * math.cos(w.heading),
+                                         y + d * math.sin(w.heading), 0.3, w.scale)
+                puffs = self.blows.step(dt)
             self.gz.update_meshes([(x, y, w.z, w.heading, w.pitch, self.mesh.level(w.bend), w.scale)
-                                   for (x, y), w in zip(poses, self.whales)], effects)
+                                   for (x, y), w in zip(poses, self.whales)], foams, puffs,
+                                  self.blows.size if self.cfg['effects'] else None)
         else:
             self.gz.update([(x, y, w.heading, w.length, w.width)
                             for (x, y), w in zip(poses, self.whales)])

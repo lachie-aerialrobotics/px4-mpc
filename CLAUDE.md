@@ -713,9 +713,18 @@ radar altimeter. The sim reproduces both so remora runs unchanged:
   20 min cycle with Ornstein-Uhlenbeck cloud cover; cloud dims the scene and removes the glare.
   It uses Gazebo's `/world/<w>/light_config` and runs on **wall time**: following `/clock` in
   Python cost about 0.3 core.
-- **White water and blows** (whale_sim `effects`; model `whale_effects`, assets from its
-  `generate.py`): foam quads around the exposed back and a disc-stack spray column. Gazebo uses
-  texture alpha as a cutout (alpha test), not a blend, so both use dithered textures.
+- **White water and blows** (`whale_effects.py`, drawn by gz_whales; assets from the
+  `whale_effects` model's `generate.py`). Gazebo uses texture alpha as a cutout (alpha test), not
+  a blend, and `visual_config` changes colours at runtime but **not transparency**. So fades are
+  swaps between nested dither levels: each level only adds speckles, so the change reads as foam
+  building up or dissolving rather than popping.
+  - Foam: per whale, a smoothed intensity (Surfacing.foam_target) shown as 7 levels x 3 "boil"
+    phases cycled at 4 Hz. When the whale dives, the foam stays behind as a fluke print and
+    dissolves over about 10 s.
+  - Blows: a shared pool of 32 puff slots x 4 levels. Each breath launches 14 puffs that rise
+    with drag (about 5-6.5 m), drift with `wind_speed`/`wind_dir_deg`, and grow sparser.
+  - All 254 effect models are spawned once via `/world/<w>/create_multiple`, then posed or parked
+    at z -100. Cost is small: whale_sim stays at about 0.8 core with 6 whales.
   - Particle emitters work: add the system at runtime via `/world/<w>/entity/system/add`. But they
     are drawn before the transparent sea surface and leave a box artifact.
 - **Visual test bench:** `scripts/sea_bench.py OUT_PREFIX [extra.sdf]` runs a private headless gz
