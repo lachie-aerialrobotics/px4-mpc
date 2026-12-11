@@ -10,8 +10,9 @@ unmodified in PX4-gazebo-models models/blue_whale) with numpy alone, and poses i
       about its own x axis by b * BEND[joint] (rad), on top of the swim cycle's calmest frame.
       b < 0 arches the back (tail down, as when rounding into a dive), b > 0 curls the tail up;
     - swimming, after those (swim()): the file's own "Swimming" animation (a 4.1 s fluke stroke
-      cycle with flipper and body motion, its swing scaled by `amplitude`) sampled at `phases`
-      phases, each with `turns` sideways
+      cycle with flipper and body motion, its swing scaled by `amplitude`, the tail carried
+      low by a constant dive bend `swim_bend` so the flukes stay under water when cruising)
+      sampled at `phases` phases, each with `turns` sideways
       bends of the spine (TURN, about the vertical) for curving into turns. Dive bend 0 is the
       swim frame at phase calm_phase, so the two sets join without a jump there.
 
@@ -34,6 +35,11 @@ import numpy as np
 # Spine joints of the Sketchfab rig, head to tail (locator3 is the root, at the head end)
 BEND = {'locator4': 0.22, 'locator5': 0.30, 'locator6': 0.38}  # rad at |b| = 1
 TURN = {'locator4': 0.08, 'locator5': 0.13, 'locator6': 0.18}  # rad at |turn| = 1 (sideways)
+# Pectoral fins (left, right: mirror sign) and their pose range, as (sweep back about the
+# vertical, lift about the body axis) in rad on top of the file's own: fin pose 0 = tucked along
+# the flanks, 1 = splayed out sideways (the file's rest is ~0.7)
+FIN = {'locator2': 1.0, 'locator1': -1.0}
+FIN_TUCKED, FIN_SPLAYED = (0.85, 0.1), (-0.35, 0.25)
 
 
 def _axis_angle(axis, a):
@@ -172,8 +178,10 @@ class _Glb:
 
 
 class WhaleMesh:
-    def __init__(self, path, length=9.0, levels=17, phases=20, turns=5, amplitude=0.5):
+    def __init__(self, path, length=9.0, levels=17, phases=20, turns=5, amplitude=0.5,
+                 swim_bend=-0.3):
         g = _Glb(path)
+        self.path, self.amplitude, self.swim_bend = path, float(amplitude), float(swim_bend)
         rest = g.meshes()
         body = np.vstack([v for v, _, _, skinned in rest if skinned])
         lo, hi = body.min(0), body.max(0)
@@ -187,15 +195,17 @@ class WhaleMesh:
         self.phases, self.turns = int(phases), int(turns)
         self.turn_values = np.linspace(-1.0, 1.0, self.turns)
         t0, t1 = g.anim_span()
-        self.cycle = t1 - t0  # s, swim cycle at the animation's own pace
+        self.t0, self.cycle = t0, t1 - t0  # s, swim cycle at the animation's own pace
         frames = [g.animation(t0 + self.cycle * p / self.phases) for p in range(self.phases)]
         # stroke amplitude: the file's stroke lifts the flukes ~2 m (13 m whale) either way, out
         # of the water on every beat when cruising; scale each joint's swing about its mean
+        self.means = {}
         for node in frames[0]:
             qs = np.array([fr[node] for fr in frames])
             qs[qs @ qs[0] < 0] *= -1
             mean = qs.mean(0)
             mean /= np.linalg.norm(mean)
+            self.means[node] = mean
             for fr, q in zip(frames, qs):
                 q = mean + amplitude * (q - mean)
                 fr[node] = q / np.linalg.norm(q)
@@ -207,6 +217,7 @@ class WhaleMesh:
                        for i in spine if i in fr)
         self.calm_phase = int(np.argmin([dev(fr) for fr in frames]))
         calm = frames[self.calm_phase]
+        self.calm = calm
         # sideways axis per spine joint: the file's vertical (y) in the joint's own frame
         up = {}
         for name in TURN:
@@ -214,12 +225,22 @@ class WhaleMesh:
             Rw = g.world(i, {}, calm)[:3, :3]
             Rw = Rw / np.linalg.norm(Rw, axis=0)
             up[g.names.index(name)] = Rw.T @ np.array([0.0, 1.0, 0.0])
+        self.up = up
+        # fin pose axes per fin, in the fin joint's own frame: the vertical and the body axis
+        P = np.array([[0.0, 0, 1], [1, 0, 0], [0, 1, 0]])  # file axes -> Gazebo axes
+        self.fin_axes = {}
+        for name, side in FIN.items():
+            i = g.names.index(name)
+            Rw = g.world(i, {}, calm)[:3, :3]
+            Rw = Rw / np.linalg.norm(Rw, axis=0)
+            self.fin_axes[i] = (side, Rw.T @ P.T @ np.array([0.0, 0, 1]),
+                                Rw.T @ P.T @ np.array([1.0, 0, 0]))
+        self._g = g
         self.faces, self.uvs, self.verts = [], [], []  # verts[pose] = list per sub-mesh
         poses = [({g.names.index(n): _rx(b * a) for n, a in BEND.items()}, calm) for b in self.bends]
         for p in range(self.phases):
             for q in self.turn_values:
-                poses.append(({g.names.index(n): _axis_angle(up[g.names.index(n)], q * a)
-                               for n, a in TURN.items()}, frames[p]))
+                poses.append((self.swim_extra(q), frames[p]))
         for k, (extra, anim) in enumerate(poses):
             meshes = g.meshes(extra, anim)
             if k == 0:
@@ -230,6 +251,40 @@ class WhaleMesh:
             self.verts.append([self._to_gz(v) for v, _, _, _ in meshes])
         self.poses = len(poses)
         self._all_verts = [np.vstack(vs) for vs in self.verts]
+
+    def frame(self, phase):
+        """{node: quaternion} of the swim cycle at phase (cycles), swing scaled as the poses."""
+        fr = self._g.animation(self.t0 + self.cycle * (phase % 1.0))
+        for node, q in fr.items():
+            m = self.means[node]
+            q = q if np.dot(q, m) >= 0 else -q
+            q = m + self.amplitude * (q - m)
+            fr[node] = q / np.linalg.norm(q)
+        return fr
+
+    def turn_extra(self, turn):
+        """{node: 3x3} sideways spine bend for turn in [-1, 1] (as the swim poses)."""
+        names = self._g.names
+        return {names.index(n): _axis_angle(self.up[names.index(n)], turn * a) for n, a in TURN.items()}
+
+    def swim_extra(self, turn):
+        """{node: 3x3} of the swim poses: the sideways bend for turn, then the tail carriage."""
+        extra = self.turn_extra(turn)
+        for node, R in self.bend_extra(self.swim_bend).items():
+            extra[node] = extra[node] @ R if node in extra else R
+        return extra
+
+    def fin_extra(self, fin):
+        """{node: 3x3} pectoral fin pose fin in [0 (tucked), 1 (splayed)]."""
+        sweep = FIN_TUCKED[0] + fin * (FIN_SPLAYED[0] - FIN_TUCKED[0])
+        lift = FIN_TUCKED[1] + fin * (FIN_SPLAYED[1] - FIN_TUCKED[1])
+        return {i: _axis_angle(z, side * sweep) @ _axis_angle(x, side * lift)
+                for i, (side, z, x) in self.fin_axes.items()}
+
+    def bend_extra(self, bend):
+        """{node: 3x3} dive bend b in [-1, 1] (as the dive poses, on the calm frame)."""
+        names = self._g.names
+        return {names.index(n): _rx(bend * a) for n, a in BEND.items()}
 
     def _to_gz(self, v):
         p = (v - self._centre) * self._scale

@@ -1,15 +1,15 @@
 """Gazebo side of whale_sim: shows the simulated whales in Gazebo and reads the vehicle's true pose.
 
 whale_sim stays the single source of truth for the whales. This module only mirrors them into
-Gazebo over gz-transport (no Gazebo plugin), through /world/<w>/create and one
-/world/<w>/set_pose_vector call per update. All models are static with no collision, so the
-vehicle can't hit them.
-  - mesh whales (update_meshes): one model per whale and baked pose (swim phases x turn bends,
-    and dive bends), whale_<i>_<k>, showing the pose_<k>.obj written by
-    whale_mesh.WhaleMesh.write_obj (set_meshes), all spawned in one create_multiple call the
-    first time; the whale's current pose is posed, the others are parked out of sight (PARK, far
-    outside every camera's view, so they aren't even drawn). (Gazebo can't deform a static mesh,
-    and its skeletal actors crashed Ogre.)
+Gazebo over gz-transport, through /world/<w>/create(_multiple), /world/<w>/set_pose_vector and
+the WhaleActors Gazebo system (PX4 gz_plugins/whale_actors, loaded from PX4's server.config).
+Nothing collides, so the vehicle can't hit the whales.
+  - mesh whales (update_meshes): one Gazebo actor per whale, whale_<i>, skinned with the glb
+    whale_actor.write_actor_glb wrote for its size (set_actors), all spawned in one
+    create_multiple call the first time. Each update publishes every whale's pose and clip time
+    (whale_actor.clip_time: base, offset, period, rate) on ACTOR_TOPIC; WhaleActors interpolates
+    the poses and advances the clip times every simulation step, so the whales move and swim
+    smoothly.
   - ellipsoid whales (update): one grey ellipsoid per whale, sunk so that its waterline ellipse
     is the whale's exposed back (the ellipse whale_sim uses for the masks);
   - whale effects (update_meshes' foams and puffs, from whale_effects.py): white water (foam
@@ -106,19 +106,13 @@ PUFF_SDF = """<model name="{name}">
 
 PARK = (2.0e4, 2.0e4, -100.0)  # where unshown models wait: beyond every camera's far clip
 
-MESH_SDF = """<?xml version="1.0"?>
-<sdf version="1.9">
-  <model name="{name}">
-    <static>true</static>
-    <pose>{x:.3f} {y:.3f} {z:.3f} 0 {pitch:.4f} {yaw:.4f}</pose>
-    <link name="body">
-      <visual name="body">
-        <cast_shadows>false</cast_shadows>
-        <geometry><mesh><uri>{uri}</uri><scale>{s:.4f} {s:.4f} {s:.4f}</scale></mesh></geometry>
-      </visual>
-    </link>
-  </model>
-</sdf>"""
+ACTOR_TOPIC = '/whale_sim/actors'  # WhaleActors' default topic
+ACTOR_SDF = """<actor name="{name}">
+    <pose>2e4 2e4 -100 0 0 0</pose>
+    <skin><filename>{glb}</filename></skin>
+    <animation name="swim"><filename>{glb}</filename><interpolate_x>false</interpolate_x></animation>
+    <script><loop>true</loop><auto_start>true</auto_start></script>
+  </actor>"""
 
 
 class GzWhales:
@@ -134,9 +128,8 @@ class GzWhales:
         self.vehicle = None  # (x, y, z, yaw, sim time, wall time) true pose, ENU
         self.subscribed = False
         self.next_try = 0.0
-        self.meshes = []      # bend level -> OBJ path (mesh whales)
-        self.shown = {}       # whale index -> bend level currently posed
-        self.levels = {}      # whale index -> set of spawned bend levels
+        self.actors = []      # whale index -> actor glb path (mesh whales)
+        self.actor_pub = None
         self.fx_ready = False
         self.fx_shown = {}       # ('foam', whale) / ('puff', slot) -> model name currently posed
 
@@ -227,27 +220,23 @@ class GzWhales:
         self.node.request(f'/world/{self.world}/set_pose_vector', req, Pose_V, Boolean, 200)
 
     # -- mesh whales ---------------------------------------------------------------------------
-    def set_meshes(self, obj_paths):
-        self.meshes = list(obj_paths)
+    def set_actors(self, glb_paths):
+        self.actors = list(glb_paths)
 
-    def _spawn_meshes(self, scales):
-        """Every pose of every whale, parked, in one call (lazily spawning them one by one while
-        flying made Gazebo stutter on each new mesh)."""
+    def _spawn_actors(self):
+        """Every whale's actor, parked until WhaleActors poses it, in one call."""
         req = EntityFactory_V()
-        for i, scale in enumerate(scales):
-            for k, path in enumerate(self.meshes):
-                f = req.data.add()
-                f.name = f'whale_{i}_{k:02d}'
-                f.sdf = MESH_SDF.format(name=f.name, uri='file://' + path, s=scale, x=PARK[0],
-                                        y=PARK[1], z=PARK[2], yaw=0.0, pitch=0.0)
-                f.allow_renaming = False
-            self.levels[i] = set(range(len(self.meshes)))
+        for i, path in enumerate(self.actors):
+            f = req.data.add()
+            f.name = f'whale_{i}'
+            f.sdf = SDF_WRAP.format(ACTOR_SDF.format(name=f.name, glb=path))
+            f.allow_renaming = False
             self.spawned.add(i)
-        t0 = time.time()
         ok, _ = self.node.request(f'/world/{self.world}/create_multiple', req, EntityFactory_V,
                                   Boolean, 20000)
-        self._info(f'whales: {len(req.data)} pose models spawned in {time.time() - t0:.1f} s'
-                   if ok else 'whales: spawning the pose models failed')
+        self._info(f'whales: {len(req.data)} actors spawned' if ok else
+                   'whales: spawning the actors failed')
+        self.actor_pub = self.node.advertise(ACTOR_TOPIC, Pose_V)
 
     def _spawn_fx(self, scales, puff_sizes):
         """All effect models, parked, in one call: foam_<whale>_<level>_<phase> and
@@ -272,11 +261,13 @@ class GzWhales:
                    'whale effects: spawning failed, none shown')
         self.fx_ready = True
 
-    def update_meshes(self, whales, foams=None, puffs=None, puff_sizes=None):
-        """whales: list of (x, y, z, yaw, pitch, pose index, scale[, roll]), Gazebo world frame.
-        Effects (whale_effects.py), optional: foams, per whale None | (x, y, yaw, level, phase);
-        puffs, per pool slot None | (x, y, z, level); puff_sizes, per slot (fixed)."""
-        if not self.meshes or not self.connect():
+    def update_meshes(self, t, whales, scales, foams=None, puffs=None, puff_sizes=None):
+        """t: sim time of the states; whales: list of (x, y, z, yaw, pitch, roll, base, offset,
+        period, rate), Gazebo world frame (the last four: whale_actor.clip_time); scales:
+        per whale (fixed). Effects (whale_effects.py), optional: foams, per whale None |
+        (x, y, yaw, level, phase); puffs, per pool slot None | (x, y, z, level); puff_sizes, per
+        slot (fixed)."""
+        if not self.actors or not self.connect():
             return
         req = Pose_V()
 
@@ -292,17 +283,19 @@ class GzWhales:
             p.orientation.y = cr * sp * cy + sr * cp * sy
             p.orientation.z = cr * cp * sy - sr * sp * cy
         if not self.spawned:
-            self._spawn_meshes([w[6] for w in whales])
-        for i, w in enumerate(whales):
-            x, y, z, yaw, pitch, k = w[:6]
-            add(f'whale_{i}_{k:02d}', x, y, z, yaw, pitch, w[7] if len(w) > 7 else 0.0)
-            old = self.shown.get(i)
-            if old is not None and old != k:
-                add(f'whale_{i}_{old:02d}', *PARK, 0.0, 0.0)
-            self.shown[i] = k
+            self._spawn_actors()
+        for i, (x, y, z, yaw, pitch, roll, base, offset, period, rate) in enumerate(whales):
+            add(f'whale_{i}', x, y, z, yaw, pitch, roll)
+            d = req.pose[-1].header.data.add()
+            d.key = 's'
+            d.value.extend([f'{base:.5f}', f'{offset:.5f}', f'{period:.5f}', f'{rate:.5f}'])
+        req.header.stamp.sec = int(t)
+        req.header.stamp.nsec = int(round((t - int(t)) * 1e9))
+        self.actor_pub.publish(req)
+        req = Pose_V()
         if foams is not None and puffs is not None:
             if not self.fx_ready:
-                self._spawn_fx([w[6] for w in whales], puff_sizes)
+                self._spawn_fx(scales, puff_sizes)
             items = [(('foam', i), None if f is None else
                       (f'foam_{i}_{f[3]}_{f[4]}', f[0], f[1], 0.03, f[2])) for i, f in enumerate(foams)]
             items += [(('puff', j), None if q is None else (f'puff_{j}_{q[3]}', q[0], q[1], q[2], 0.0))
@@ -314,4 +307,5 @@ class GzWhales:
                 if old is not None and (show is None or old != show[0]):
                     add(old, *PARK, 0.0, 0.0)
                 self.fx_shown[key] = None if show is None else show[0]
-        self.node.request(f'/world/{self.world}/set_pose_vector', req, Pose_V, Boolean, 200)
+        if req.pose:
+            self.node.request(f'/world/{self.world}/set_pose_vector', req, Pose_V, Boolean, 200)
