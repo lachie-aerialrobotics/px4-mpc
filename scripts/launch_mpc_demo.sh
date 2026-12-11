@@ -35,6 +35,9 @@
 #   --fly  arm and switch to Offboard automatically once everything is ready, so the MPC takes
 #          off by itself (to ENU (0, 0, 3)). With --real: take off (PX4 Takeoff mode), then switch
 #          to Position mode. Progress is logged to ~/px4_ws/auto_fly.log.
+#   --start-alt H  with --real --fly: the takeoff goes to H m (default 20), and with --herelink the
+#          Herelink gets no telemetry or video until the drone hovers there, so the pilot picks it
+#          up already flying (no boot warnings, no takeoff from the sea surface).
 #   --gui  also show the Gazebo window (by default Gazebo is headless and RViz shows the vehicle).
 #   --qgc  also open QGroundControl on Windows (not by default).
 #   --no-rviz  don't open RViz or rqt_reconfigure (use with --gui: one 3D window keeps WSLg responsive).
@@ -43,10 +46,11 @@
 # Without --fly: arm + switch to Offboard yourself (QGC, or `commander mode offboard` then
 # `commander arm` at pxh>). The MPC only sends commands while PX4 is in Offboard mode.
 
-FLY=0; GUI=0; QGC=0; SPEED=1; MODEL=; WHALES=0; WORLD=; REAL=0; HERELINK=0; MPC_ARGS=()
+FLY=0; START_ALT=20; GUI=0; QGC=0; SPEED=1; MODEL=; WHALES=0; WORLD=; REAL=0; HERELINK=0; MPC_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --fly) FLY=1; shift ;;
+        --start-alt) START_ALT="$2"; shift 2 ;;
         --joystick) MPC_ARGS+=(trajectory:=joystick); shift ;;
         --ground-target) MPC_ARGS+=(controller:=mpc_ground_target trajectory:=ground_target); shift ;;
         --whales)
@@ -110,6 +114,11 @@ fi
 
 # Windows Terminal treats a standalone ";" argument as "next tab". Passed as its own
 # argument it reaches wt.exe intact; never embed ";" inside a tab's command.
+# Herelink pick-up in flight: herelink_rc holds telemetry/video until auto_fly creates this file.
+READY_FILE="$HOME/px4_ws/.sim_airborne"
+rm -f "$READY_FILE"
+[ $REAL = 1 ] && [ $FLY = 1 ] && [ $HERELINK = 1 ] && MPC_ARGS+=(herelink_ready_file:="$READY_FILE")
+
 cd /mnt/c || exit 1
 REMORA_TAB=()
 REMORA_ARGS=(); [ $HERELINK = 1 ] && REMORA_ARGS=(--herelink)
@@ -121,7 +130,7 @@ wt.exe -w new --title "Sim" wsl.exe -d "$DISTRO" -- "$SCRIPTS/launch_sim.sh" "${
 
 if [ $FLY = 1 ]; then
     # Detached, so it keeps going after this launcher (or the terminal that ran it) exits.
-    FLY_ARGS=(180); [ $REAL = 1 ] && FLY_ARGS=(--position 180)
+    FLY_ARGS=(180); [ $REAL = 1 ] && FLY_ARGS=(--position --alt "$START_ALT" --ready-file "$READY_FILE" 180)
     setsid nohup "$SCRIPTS/auto_fly.sh" "${FLY_ARGS[@]}" >"$HOME/px4_ws/auto_fly.log" 2>&1 < /dev/null &
     echo "auto-fly started: takes off once everything is ready (log: ~/px4_ws/auto_fly.log)"
 fi

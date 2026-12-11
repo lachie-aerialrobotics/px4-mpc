@@ -722,6 +722,10 @@ The user's real Herelink flies the sim, as on the real drone:
 - Video: remora's overlay goes to 127.0.0.2:5600, and herelink_rc relays it to the Herelink's
   UDP 5600 (and the laptop).
 - The sea world's origin is Exmouth Gulf, WA (-21.95, 114.22); it was PX4's Zurich default.
+- `--fly` (with --real) takes off to `--start-alt` (20 m; MIS_TAKEOFF_ALT set for the climb, then
+  restored) and switches to Position mode. herelink_rc holds the Herelink's telemetry and video
+  until PX4's preflight checks pass and, with --fly, until auto_fly creates `~/px4_ws/.sim_airborne`,
+  so the pilot picks the drone up hovering (no boot warnings or takeoff on the Herelink).
 
 ## Sea visuals (added 2026-12-11)
 - **Whales:** 6 by default, total length uniform in 10-17 m (`length_min`/`length_max`). Rigged

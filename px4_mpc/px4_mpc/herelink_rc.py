@@ -14,6 +14,10 @@ gimbal), ~25 Hz each. This node:
   * publishes SBUS1 and SBUS2 (raw SBUS values) on /herelink/sbus1 and /herelink/sbus2: siyi_sim
     steers the gimbal from SBUS2 like the real SIYI, whose SBUS input comes straight from the air
     unit;
+  * holds the Herelink's telemetry and video back until PX4's preflight checks pass (so it doesn't
+    announce PX4's boot-time warnings) and, with ready_file, until that file exists
+    (auto_fly.sh writes it once the drone hovers at its start altitude, so the pilot picks the
+    drone up in flight); RC is forwarded throughout, since PX4 needs it to pass its checks;
   * once the bridge reports the Herelink's address ("HLIP <ip>" packets), opens a PX4 MAVLink
     link to its QGC (PX4 UDP telemetry_port <-> Herelink 14550, telemetry_mode streams), so
     the Herelink shows the vehicle and its buttons (e.g. toggle arm) reach PX4. WSL reaches the
@@ -25,7 +29,8 @@ gimbal), ~25 Hz each. This node:
 Parameters: port (16666, from the bridge), px4_mavlink (127.0.0.1:14280), rc_params (file of
 "NAME VALUE" lines; '' = leave PX4's), px4_bin (PX4's px4-* client commands, to set them),
 telemetry_port (14590; 0 = no telemetry), telemetry_mode ('' = PX4's normal streams, as the
-laptop QGC gets; or a PX4 mavlink -m mode, e.g. minimal; PX4 has no mode named normal), video_listen (127.0.0.2), video_port (5600; 0 = no relay), video_to_host (true).
+laptop QGC gets; or a PX4 mavlink -m mode, e.g. minimal; PX4 has no mode named normal), ready_file ('' = only wait for
+the preflight checks), ready_timeout (300 s: open anyway after this), video_listen (127.0.0.2), video_port (5600; 0 = no relay), video_to_host (true).
 """
 import os
 import socket
@@ -80,6 +85,9 @@ class HerelinkRc(Node):
         self.video_listen = self.declare_parameter('video_listen', '127.0.0.2').value
         self.video_port = self.declare_parameter('video_port', 5600).value
         self.video_to_host = self.declare_parameter('video_to_host', True).value
+        self.ready_file = os.path.expanduser(self.declare_parameter('ready_file', '').value)
+        self.ready_timeout = self.declare_parameter('ready_timeout', 300.0).value
+        self.gcs_ready = threading.Event()  # telemetry and video may go to the Herelink
         self.herelink_ip = None
         self.px4_ready = threading.Event()
         self.pub1 = self.create_publisher(UInt16MultiArray, '/herelink/sbus1', 10)
@@ -116,8 +124,28 @@ class HerelinkRc(Node):
         if self.rc_params:
             self.apply_params()
         self.px4_ready.set()
+        self.wait_until_ready()
+        self.gcs_ready.set()
         if self.herelink_ip:
             self.start_telemetry(self.herelink_ip)
+
+    def wait_until_ready(self):
+        """Until PX4's preflight checks pass and the ready_file (if any) exists."""
+        deadline = time.monotonic() + self.ready_timeout
+        what = 'preflight checks' + (f' and {self.ready_file}' if self.ready_file else '')
+        self.get_logger().info(f'Herelink telemetry and video held until {what}')
+        while self.running and time.monotonic() < deadline:
+            try:
+                status = self.px4('listener', 'vehicle_status').stdout
+            except (OSError, subprocess.TimeoutExpired):
+                status = ''
+            preflight = 'pre_flight_checks_pass: True' in status
+            if preflight and (not self.ready_file or os.path.exists(self.ready_file)):
+                return
+            time.sleep(1.0)
+        if self.running:
+            self.get_logger().warn(f'still waiting for {what} after {self.ready_timeout:.0f} s: '
+                                   'opening telemetry and video anyway')
 
     def start_telemetry(self, ip):
         """PX4 MAVLink link to the Herelink's QGC."""
@@ -140,7 +168,7 @@ class HerelinkRc(Node):
         self.herelink_ip = ip
         self.get_logger().info(f'Herelink at {ip}' + (f', video relayed to {ip}:5600'
                                                        if self.video_port else ''))
-        if self.px4_ready.is_set():
+        if self.gcs_ready.is_set():
             threading.Thread(target=self.start_telemetry, args=(ip,), daemon=True).start()
 
     def relay_video(self):
@@ -164,6 +192,8 @@ class HerelinkRc(Node):
             try:
                 b = rx.recv(65536)
             except socket.timeout:
+                continue
+            if not self.gcs_ready.is_set():
                 continue
             for dst in (self.herelink_ip, host):
                 if dst:

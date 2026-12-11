@@ -100,7 +100,8 @@ def generate_launch_description():
       herelink (default false): run herelink_rc: the Herelink controller (forwarded by
                            scripts/herelink_bridge.py on Windows) as PX4's RC, with the real
                            drone's RC parameters, and its gimbal wheel steering siyi_sim
-                           (launch_mpc_demo.sh --herelink).
+                           (launch_mpc_demo.sh --herelink). herelink_ready_file: its
+                           ready_file (Herelink telemetry/video held until it exists).
       reconfigure (default = rviz): open rqt_reconfigure, with sliders for every MPC tunable
                            (select /px4_mpc/mpc_quadrotor). Slider ranges come from PX4's
                            parameters, read by the MPC node at startup.
@@ -138,12 +139,14 @@ def generate_launch_description():
         DeclareLaunchArgument('siyi', default_value='false'),
         DeclareLaunchArgument('sea_lighting', default_value='false'),
         DeclareLaunchArgument('herelink', default_value='false'),
+        DeclareLaunchArgument('herelink_ready_file', default_value=''),
         Node(
             package='px4_mpc',
             executable='herelink_rc',
             name='herelink_rc',
             output='screen',
             emulate_tty=True,
+            parameters=[{'ready_file': LaunchConfiguration('herelink_ready_file')}],
             condition=IfCondition(LaunchConfiguration('herelink')),
         ),
         Node(
