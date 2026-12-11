@@ -32,6 +32,8 @@ setup(
                 'test_setpoints = px4_mpc.test.test_setpoints:main',
                 'rviz_pos_marker = px4_mpc.rviz_pos_marker:main',
                 'gz_clock_bridge = px4_mpc.gz_clock_bridge:main',
+                'siyi_sim = px4_mpc.siyi_sim:main',
+            'sea_lighting = px4_mpc.sea_lighting:main',
         ],
     },
 )

@@ -668,3 +668,56 @@ reaches the tracker as it will with a real camera.
   - base test on the default world: PASS.
 - **Self-kill trap:** never name `mpc_quadrotor_launch.py` in your own command lines (it matches
   `[m]pc_quadrotor`).
+
+## Remora drone sim: x500_siyi, SIYI emulator, `--real` (added 2026-12-11)
+The user's real drone (REMORA-AAD/remora, cloned at `~/remora`) has a SIYI A8 mini gimbal camera
+(SIYI SDK over UDP 37260, H.265 RTSP `rtsp://192.168.144.25:8554/main.264`) and an Ainstein US-D1
+radar altimeter. The sim reproduces both so remora runs unchanged:
+- **Model `x500_siyi`** (airframe 4022 in PX4-Autopilot-AAM; models `x500_siyi` and `siyi_a8_mini`
+  on PX4-gazebo-models `remora`): a 3-axis gimbal (velocity-commanded joints), a 1280x720 camera
+  with the real intrinsics and distortion, and a downward 1-ray gpu_lidar standing in for the
+  US-D1 (10 Hz, 0.315-50 m). It reaches MAVROS as `/mavros/rangefinder`.
+- **`siyi_sim`** stabilises the gimbal from the true attitude (Gazebo odometry). Pitch rate comes
+  from RC aux1, yaw stays centred, and it starts 70 deg down. It also hosts `siyi_emulator.py`:
+  - the SIYI SDK server (the commands remora's `siyi_sdk.py` uses: firmware, hardware ID (A8 mini),
+    attitude, gimbal speed, centre, set angles, data stream);
+  - the RTSP H.265 server. The encoder is `auto`: ffmpeg `hevc_nvenc` when it works, else x265.
+    GStreamer 1.20's nvh26xenc can't be used: the 621 driver dropped its legacy presets.
+- **`launch_mpc_demo.sh --real [--whales] [--fly] [--no-rviz]`**: no MPC (`controller:=none`), PX4
+  in Position mode (`auto_fly.sh --position`: takeoff, then posctl), plus a 4th tab `remora`
+  (`run_remora.sh`, `~/remora_ws` with a symlink to `~/remora`; remora branch `sim_integration`):
+  MAVROS on udp 14540 plus remora's nodes, with `camera_node_sim` (the hardware camera_node with
+  its Jetson GStreamer elements swapped for software ones).
+  - Needs `sudo ip addr add 192.168.144.25/32 dev lo` once per WSL boot (the SIYI's address).
+  - `launch_sim.sh --no-video` keeps PX4's GstCameraSystem off QGC's port 5600, which gets
+    remora's overlay stream instead.
+- **MAVROS link** (udp 14580 -> 14540) is restarted at about 92 KB/s, like the real 921600-baud
+  serial link (it was 4 MB/s, costing about 1.7 cores in MAVROS), with DISTANCE_SENSOR at 50 Hz.
+- **GStreamer + rclpy crash** on desktop Ubuntu: GStreamer loads libunwind, which breaks FastDDS's
+  exception handling, so node creation segfaults or aborts. Fix: load
+  `ctypes.CDLL('libgcc_s.so.1', RTLD_GLOBAL)` before importing gi (done in camera_node_sim).
+- The camera bridge to `/camera/image_raw` only runs with RViz. The user prefers demos without
+  RViz (`--no-rviz`), since the laptop is CPU-bound.
+
+## Sea visuals (added 2026-12-11)
+- **Whales:** 6 by default, total length uniform in 10-17 m (`length_min`/`length_max`). Rigged
+  mesh via `whale_mesh.py` (17 precomputed spine-bend levels, swapped in Gazebo); no shadows.
+- **Underwater:** `sea_surface` is a transparent surface, three tinted transparent layers and an
+  opaque floor at 3.2 m, so shallow whales show through and fade by about 3 m. **Transparent
+  visuals are drawn in declaration order**: keep the layers declared deepest first.
+  - whale_sim masks include parts within `visible_depth` (default 1.5 m) of the surface. The
+    footprint skips downward-facing triangles and buckets triangles by size: about 3 ms per whale.
+- **Glare:** a generated ripple normal map, roughness 0.15, and the sun at full specular give a
+  glitter path.
+- **`sea_lighting`** (launch arg `sea_lighting`, set with the sea world): the sun arcs over a
+  20 min cycle with Ornstein-Uhlenbeck cloud cover; cloud dims the scene and removes the glare.
+  It uses Gazebo's `/world/<w>/light_config` and runs on **wall time**: following `/clock` in
+  Python cost about 0.3 core.
+- **White water and blows** (whale_sim `effects`; model `whale_effects`, assets from its
+  `generate.py`): foam quads around the exposed back and a disc-stack spray column. Gazebo uses
+  texture alpha as a cutout (alpha test), not a blend, so both use dithered textures.
+  - Particle emitters work: add the system at runtime via `/world/<w>/entity/system/add`. But they
+    are drawn before the transparent sea surface and leave a box artifact.
+- **Visual test bench:** `scripts/sea_bench.py OUT_PREFIX [extra.sdf]` runs a private headless gz
+  server with the sea model, whales at fixed depths, a down camera and a sun-facing camera, and
+  saves a frame from each (about 5 s per render). Use it to iterate on looks before a full sim.

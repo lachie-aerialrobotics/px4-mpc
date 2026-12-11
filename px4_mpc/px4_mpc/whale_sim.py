@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Simulated whale detections: moving ellipses on the ground (z = 0), seen through the drone's
+"""Simulated whale detections: moving whales at the sea surface (z = 0), seen through the drone's
 camera, published as a ground-plane mask.
 
 Stands in for the real pipeline (camera -> whale segmentation -> masks projected onto the
@@ -7,12 +7,24 @@ ground). The output carries no identities or tracking: just which ground cells t
 and which of them are whale, so the consumer (whale_tracker.BlobTracker) does its own
 association between frames, as it must with the real detector.
 
-Whales: ellipses 2 m x 5 m (the exposed back of a humpback) times a random scale of 1..2,
-aligned with their direction of travel. Speed and turn rate wander randomly (Ornstein-
+Whales (whale_shape):
+  'mesh' (default when whale_model loads): a rigged 3D whale (whale_mesh.py), with a total
+     length drawn uniformly from length_min..length_max (default 10..17 m; scale = length /
+     whale_length), its origin cruise_depth (x scale) under the surface so about 2 m x 5 m of
+     back shows at scale 1 (a whale_length = 9 m whale). The mask is whatever part of the posed mesh is
+     above z = -visible_depth (default 1.5 m: shallow parts show through the water, as in the
+     Gazebo sea), seen from above: an irregular blob that changes as the whale breathes and dives.
+     Each whale cycles (Surfacing, seeded): cruising at the surface for surface_time_min..max s,
+     with a breath every ~breath_interval s (head and blowhole lift clear); then, if dives, it
+     rounds into a dive (back arches, nose down, sinks: nothing visible) for
+     dive_time_min..max s, and rises back nose first.
+  'ellipse': flat ellipses 2 m x 5 m times the scale (the original stand-in; no dives).
+Whales move along their direction of travel. Speed and turn rate wander randomly (Ornstein-
 Uhlenbeck processes: speed around speed_mean, clipped to speed_min..speed_max <= 5 m/s), and
 whales that stray beyond arena_radius of the origin turn back towards it.
 scenario 'pass' (for tests): one whale of scale 1.4 from (pass_x, pass_y), heading east at
-pass_speed, straight, once the vehicle is above pass_start_altitude (so tests are repeatable).
+pass_speed, straight, once the vehicle is above pass_start_altitude (so tests are repeatable);
+no dives in 'pass' and 'wander'.
 scenario 'wander': as 'pass', then after wander_delay s of motion it wanders, harder than the
 default (speed mean 2.5 m/s, turn sigma 0.1 rad/s, tau 8 s).
 
@@ -20,8 +32,10 @@ Camera: pinhole, optical axis along the body line (line_angle_deg below the body
 the ground-target MPC), horizontal field of view camera_hfov_deg, aspect camera_aspect
 (width / height). Only ground cells inside the image and within camera_max_range are seen.
 
-Gazebo (gz_whales.py, parameter gazebo, default on): the whales are also shown in Gazebo as grey
-ellipsoids (the sea world, PX4_GZ_WORLD=sea, gives them a water surface). The whales then live in
+Gazebo (gz_whales.py, parameter gazebo, default on): the whales are also shown in Gazebo, as the
+same posed meshes (or grey ellipsoids for 'ellipse'), with white water around surfaced whales and
+blows at each breath (parameter effects, default on; mesh whales only; not in the masks); the sea world, PX4_GZ_WORLD=sea, gives
+them a water surface. The whales then live in
 the Gazebo world frame, and with the vehicle's true pose from Gazebo the masks are projected the
 way the real system's would be: the true camera sees the true whales, and the mask is placed with
 the EKF's pose, so GPS / height-estimate error shows up as the whale being offset (and drifting)
@@ -33,16 +47,19 @@ with like. Attitude-estimate error is ignored.
 Topics (frame 'map', ENU):
   /whale/ground_mask  nav_msgs/OccupancyGrid  -1 unseen, 0 seen (water), 100 whale. Covers the
                                               camera footprint's bounding box.
-  /whale_sim/markers  MarkerArray             true whale outlines (faint) and the footprint
+  /whale_sim/markers  MarkerArray             true exposed whale outlines (faint), camera footprint
   /whale_sim/truth    geometry_msgs/PoseArray true whale centres and headings (for tests)
 """
 
 import array
 import collections
 import math
+import os
+import tempfile
 
 import numpy as np
 import rclpy
+from scipy.ndimage import binary_erosion
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy
 from geometry_msgs.msg import Point, Pose, PoseArray
@@ -52,6 +69,97 @@ from px4_msgs.msg import VehicleAttitude, VehicleLocalPosition
 
 from px4_mpc.mpc_quadrotor import quaternion_to_rotation
 from px4_mpc.gz_whales import GzWhales
+from px4_mpc.whale_mesh import WhaleMesh
+
+DEFAULT_MODEL = os.path.expanduser(
+    '~/px4_ws/PX4-Autopilot-AAM/Tools/simulation/gz/models/blue_whale/meshes/blue_whale.glb')
+
+
+def _ease(s):
+    return 0.5 - 0.5 * math.cos(math.pi * min(max(s, 0.0), 1.0))
+
+
+class Surfacing:
+    """Vertical behaviour of a mesh whale: depth of its origin, pitch (> 0 nose down) and spine
+    bend (< 0 arched) over time. States: surface (with breaths) -> round -> under -> rise."""
+    ROUND, RISE, BREATH = 9.0, 6.0, 3.0
+
+    def __init__(self, rng, cfg, scale, dives):
+        self.rng, self.cfg, self.k, self.dives = rng, cfg, scale, dives
+        self.cruise = -cfg['cruise_depth'] * scale
+        self.deep = self.cruise - 8.0 * scale
+        self.state, self.t0, self.until, self.breath, self.next_breath = 'surface', None, 0, None, 0
+
+    def _after(self, t, lo, hi):
+        return t + self.rng.uniform(lo, hi)
+
+    def rounding(self, s):
+        """(z, pitch, bend) at fraction s of the dive: the whale rises and humps its back
+        (arched spine, nose going down), then slides under, tail last."""
+        hump = 0.55 * self.k * math.sin(math.pi * min(s / 0.6, 1.0))
+        sink = 6.0 * self.k * _ease((s - 0.35) / 0.65) ** 2
+        return self.cruise + hump - sink, 0.6 * _ease(s), -0.9 * math.sin(math.pi * s)
+
+    def effects(self, t):
+        """(foam, blow stage) at sim time t, for Gazebo: foam None | 'light' | 'heavy' (heavy while
+        breathing, rounding into a dive and breaking the surface on the rise); blow stage None or
+        0..2 over a breath (the blow appears as the blowhole clears, then rises and thins out)."""
+        if self.t0 is None:
+            return None, None
+        if self.state == 'surface':
+            if self.breath is None:
+                return 'light', None
+            s = (t - self.breath) / self.BREATH
+            stage = None if s < 0.12 else 0 if s < 0.4 else 1 if s < 0.7 else 2 if s < 1.0 else None
+            return 'heavy', stage
+        if self.state == 'round':
+            return ('heavy' if (t - self.t0) / self.ROUND < 0.55 else None), None
+        if self.state == 'rise':
+            return ('heavy' if (t - self.t0) / self.RISE > 0.75 else None), None
+        return None, None
+
+    def update(self, t):
+        """(z, pitch, bend) at sim time t."""
+        c = self.cfg
+        if self.t0 is None:  # first call: random phase in the surface period
+            self.t0 = t
+            self.until = self._after(t, 0.3 * c['surface_time_min'], c['surface_time_max'])
+            self.next_breath = t + self.rng.uniform(0.2, 1.0) * c['breath_interval']
+        if self.state == 'surface':
+            if self.dives and t >= self.until:
+                self.state, self.t0 = 'round', t
+            else:
+                if self.breath is None and t >= self.next_breath:
+                    self.breath = t
+                z, pitch = self.cruise, 0.0
+                if self.breath is not None:
+                    s = (t - self.breath) / self.BREATH
+                    if s >= 1.0:
+                        self.breath = None
+                        self.next_breath = t + self.rng.uniform(0.5, 1.5) * c['breath_interval']
+                    else:
+                        e = math.sin(math.pi * s)
+                        z, pitch = self.cruise + 0.35 * self.k * e, -0.12 * e
+                return z, pitch, 0.0
+        if self.state == 'round':
+            s = (t - self.t0) / self.ROUND
+            if s >= 1.0:
+                self.state, self.until = 'under', self._after(t, c['dive_time_min'], c['dive_time_max'])
+            else:
+                return self.rounding(s)
+        if self.state == 'under':
+            if t >= self.until:
+                self.state, self.t0 = 'rise', t
+            else:
+                return self.deep, 0.0, 0.0
+        # rise
+        s = (t - self.t0) / self.RISE
+        if s >= 1.0:
+            self.state = 'surface'
+            self.until = self._after(t, c['surface_time_min'], c['surface_time_max'])
+            self.next_breath = t + self.rng.uniform(0.5, 1.5) * c['breath_interval']
+            return self.cruise, 0.0, 0.0
+        return self.deep + (self.cruise - self.deep) * _ease(s), -0.25 * (1.0 - s), 0.0
 
 
 class Whale:
@@ -64,8 +172,12 @@ class Whale:
         self.turn_rate = 0.0
         self.width = self.BASE_WIDTH * scale
         self.length = self.BASE_LENGTH * scale
+        self.scale = scale
         self.rng = rng
         self.fixed = fixed  # constant speed and heading
+        self.z, self.pitch, self.bend = 0.0, 0.0, 0.0  # mesh whales: origin depth, pitch, bend
+        self.surfacing = None
+        self.footprint = None  # mesh whales: (x0, y0, grid) of the exposed back
 
     def step(self, dt, cfg):
         if not self.fixed:
@@ -153,16 +265,21 @@ class WhaleSim(Node):
     def __init__(self):
         super().__init__('whale_sim')
         params = {
-            'scenario': 'random', 'num_whales': 3, 'seed': 1,
+            'scenario': 'random', 'num_whales': 6, 'seed': 1,
             'speed_mean': 2.0, 'speed_sigma': 1.0, 'speed_tau': 20.0,
             'speed_min': 0.3, 'speed_max': 5.0,
             'turn_sigma': 0.05, 'turn_tau': 15.0, 'arena_radius': 60.0, 'spawn_radius': 40.0,
-            'scale_min': 1.0, 'scale_max': 2.0,
+            'length_min': 10.0, 'length_max': 17.0,  # total whale length [m]
             'pass_x': -25.0, 'pass_y': 1.0, 'pass_speed': 1.5, 'pass_start_altitude': 6.0,
             'wander_delay': 20.0,
             'camera_hfov_deg': 80.0, 'camera_aspect': 16.0 / 9.0, 'line_angle_deg': 70.0,
             'camera_max_range': 60.0, 'resolution': 0.15, 'rate': 10.0,
             'gazebo': True, 'gazebo_rate': 20.0, 'gz_world': '', 'gz_model': 'auto',
+            'whale_shape': 'auto', 'whale_model': DEFAULT_MODEL, 'whale_length': 9.0,
+            'bend_levels': 17, 'cruise_depth': 0.65, 'dives': True, 'visible_depth': 1.5,
+            'effects': True,
+            'surface_time_min': 40.0, 'surface_time_max': 120.0,
+            'dive_time_min': 15.0, 'dive_time_max': 40.0, 'breath_interval': 12.0,
         }
         for k, v in params.items():
             self.declare_parameter(k, v)
@@ -180,9 +297,22 @@ class WhaleSim(Node):
                 self.whales.append(Whale(r * math.cos(a), r * math.sin(a),
                                          rng.uniform(0.0, 2 * np.pi),
                                          rng.uniform(P['speed_min'], P['speed_mean']),
-                                         rng.uniform(P['scale_min'], P['scale_max']), rng))
+                                         rng.uniform(P['length_min'], P['length_max'])
+                                         / P['whale_length'], rng))
         self.camera = Camera(P['camera_hfov_deg'], P['camera_aspect'], P['line_angle_deg'],
                              P['camera_max_range'])
+        self.mesh = None
+        if P['whale_shape'] in ('auto', 'mesh'):
+            try:
+                self.mesh = WhaleMesh(P['whale_model'], P['whale_length'], P['bend_levels'])
+            except Exception as e:  # missing file, bad format
+                if P['whale_shape'] == 'mesh':
+                    raise
+                self.get_logger().warn(f"whale_sim: no whale mesh ({e}); using ellipses")
+        if self.mesh is not None:
+            dives = P['dives'] and P['scenario'] not in ('pass', 'wander')
+            for w in self.whales:
+                w.surfacing = Surfacing(rng, P, w.scale, dives)
 
         qos = QoSProfile(reliability=QoSReliabilityPolicy.RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
                          durability=QoSDurabilityPolicy.RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
@@ -203,11 +333,15 @@ class WhaleSim(Node):
         if P['gazebo']:
             self.gz = GzWhales(P['gz_world'], P['gz_model'], self.get_logger())
             if self.gz.available:
+                if self.mesh is not None:
+                    cache = os.path.join(tempfile.gettempdir(), f'whale_sim_meshes_{os.getuid()}')
+                    self.gz.set_meshes(self.mesh.write_obj(cache))
                 self.create_timer(1.0 / P['gazebo_rate'], self.gz_step)
             else:
                 self.get_logger().warn('whale_sim: no gz Python bindings; whales not shown in Gazebo')
                 self.gz = None
         self.get_logger().info(f"whale_sim: {len(self.whales)} whale(s), scenario {P['scenario']}, "
+                               f"shape {'mesh' if self.mesh is not None else 'ellipse'}, "
                                f"camera {P['camera_hfov_deg']:g} deg")
 
     def att_cb(self, msg):  # NED/FRD -> ENU/FLU, as mpc_quadrotor
@@ -224,9 +358,27 @@ class WhaleSim(Node):
         t = self.get_clock().now().nanoseconds * 1e-9
         moving = self.last_t is not None and not self.held()
         ahead = min(max(t - self.last_t, 0.0), 0.2) if moving else 0.0
-        self.gz.update([(w.p[0] + w.speed * ahead * math.cos(w.heading),
-                         w.p[1] + w.speed * ahead * math.sin(w.heading),
-                         w.heading, w.length, w.width) for w in self.whales])
+        poses = [(w.p[0] + w.speed * ahead * math.cos(w.heading),
+                  w.p[1] + w.speed * ahead * math.sin(w.heading)) for w in self.whales]
+        if self.mesh is not None:
+            # Spawning many meshes while the Gazebo window is still loading can leave them out of
+            # it: wait until the vehicle is flying (or 30 s), by which time the window is up.
+            if not self.gz.spawned and t < 30.0 and (self.position is None or self.position[2] < 1.0):
+                return
+            effects = []
+            for (x, y), w in zip(poses, self.whales):
+                foam, stage = w.surfacing.effects(t) if self.cfg['effects'] else (None, None)
+                blow = None
+                if stage is not None:  # blowhole: ~22 % of the length ahead of the centre
+                    d = 0.22 * self.cfg['whale_length'] * w.scale
+                    blow = (stage, x + d * math.cos(w.heading), y + d * math.sin(w.heading), 0.1,
+                            0.55 + 0.3 * w.scale)  # column ~8-10 m tall
+                effects.append((foam, blow))
+            self.gz.update_meshes([(x, y, w.z, w.heading, w.pitch, self.mesh.level(w.bend), w.scale)
+                                   for (x, y), w in zip(poses, self.whales)], effects)
+        else:
+            self.gz.update([(x, y, w.heading, w.length, w.width)
+                            for (x, y), w in zip(poses, self.whales)])
 
     def held(self):
         return (self.cfg['scenario'] in ('pass', 'wander') and (
@@ -276,6 +428,16 @@ class WhaleSim(Node):
                 cfg = dict(cfg, speed_mean=2.5, turn_sigma=0.1, turn_tau=8.0)
             for w in self.whales:
                 w.step(dt, cfg)
+        if self.mesh is not None:
+            res = float(self.cfg['resolution'])
+            for w in self.whales:
+                if not held:
+                    w.z, w.pitch, w.bend = w.surfacing.update(t)
+                else:
+                    w.z = -self.cfg['cruise_depth'] * w.scale
+                w.footprint = self.mesh.footprint(self.mesh.level(w.bend), w.p[0], w.p[1], w.z,
+                                                  w.heading, w.pitch, w.scale, res,
+                                                  float(self.cfg['visible_depth']))
         self.last_t = t
         stamp = now.to_msg()
         offset, ratio = self.estimate_error()
@@ -305,7 +467,16 @@ class WhaleSim(Node):
         Xt = p[0] - offset[0] + (X - p[0]) * ratio
         Yt = p[1] - offset[1] + (Y - p[1]) * ratio
         for w in self.whales:
-            grid[seen & w.contains(Xt, Yt)] = 100
+            if self.mesh is None:
+                grid[seen & w.contains(Xt, Yt)] = 100
+            elif w.footprint is not None:
+                x0, y0, fp = w.footprint
+                j = np.floor((Xt - x0) / res).astype(int)
+                i = np.floor((Yt - y0) / res).astype(int)
+                ok = seen & (i >= 0) & (j >= 0) & (i < fp.shape[0]) & (j < fp.shape[1])
+                hit = np.zeros_like(ok)
+                hit[ok] = fp[i[ok], j[ok]]
+                grid[hit] = 100
         msg = OccupancyGrid()
         msg.header.frame_id = 'map'
         msg.header.stamp = stamp
@@ -337,11 +508,23 @@ class WhaleSim(Node):
             m.header.stamp = stamp
             m.ns = 'whale_truth'
             m.id = i
-            m.type = Marker.LINE_STRIP
             m.scale.x = 0.04
             m.color.r, m.color.g, m.color.b, m.color.a = 0.4, 0.4, 0.5, 0.5
             m.pose.orientation.w = 1.0
-            m.points = [_point(x, y, 0.01) for x, y in w.outline() + offset]
+            if self.mesh is None:
+                m.type = Marker.LINE_STRIP
+                m.points = [_point(x, y, 0.01) for x, y in w.outline() + offset]
+            else:  # edge cells of the exposed back (none while it is under)
+                m.type = Marker.POINTS
+                m.scale.y = 0.04
+                if w.footprint is not None:
+                    x0, y0, fp = w.footprint
+                    res = float(self.cfg['resolution'])
+                    edge = fp & ~binary_erosion(fp)
+                    i, j = np.nonzero(edge)
+                    m.points = [_point(x0 + (b + 0.5) * res + offset[0],
+                                       y0 + (a + 0.5) * res + offset[1], 0.01)
+                                for a, b in zip(i, j)]
             markers.append(m)
         m = Marker()
         m.header.frame_id = 'map'
