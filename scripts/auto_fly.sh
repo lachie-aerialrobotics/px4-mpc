@@ -5,7 +5,12 @@
 # once the sim, XRCE agent and MPC node are up.
 #
 # Usage: auto_fly.sh [timeout_s]   (default 120). Exit 0 once armed + Offboard, else 1.
+#        auto_fly.sh --position [timeout_s]: no MPC (the real remora drone's way of flying): take
+#        off with PX4's Takeoff mode, then switch to Position mode for the pilot's sticks (QGC
+#        virtual joystick or a USB joystick set up in QGC). Exit 0 once in Position mode.
 
+POSITION=0
+[ "${1:-}" = --position ] && { POSITION=1; shift; }
 TIMEOUT="${1:-120}"
 PX4_BIN="$HOME/px4_ws/PX4-Autopilot-AAM/build/px4_sitl_default/bin"
 
@@ -21,6 +26,37 @@ until [ -S /tmp/px4-sock-0 ] && pgrep -x px4 >/dev/null; do
     [ $SECONDS -ge $deadline ] && { log "timed out waiting for PX4"; exit 1; }
     sleep 1
 done
+
+if [ $POSITION = 1 ]; then
+    log "waiting for preflight checks (EKF, sensors)..."
+    until [ "$(field vehicle_status pre_flight_checks_pass)" = "True" ]; do
+        [ $SECONDS -ge $deadline ] && { log "timed out: preflight checks never passed"; exit 1; }
+        sleep 1
+    done
+    # nav_state 17 = AUTO_TAKEOFF, 4 = AUTO_LOITER (Hold, once at MIS_TAKEOFF_ALT), 2 = POSCTL
+    until [ "$(field vehicle_status arming_state)" = "2" ]; do
+        [ $SECONDS -ge $deadline ] && { log "timed out: could not arm + take off"; exit 1; }
+        "$PX4_BIN/px4-commander" takeoff >/dev/null 2>&1
+        sleep 2
+    done
+    log "taking off..."
+    until [ "$(field vehicle_status nav_state)" = "4" ]; do
+        [ $SECONDS -ge $deadline ] && { log "timed out: takeoff did not finish"; exit 1; }
+        sleep 1
+    done
+    log "at takeoff altitude (Hold); switching to Position mode..."
+    for _ in 1 2 3 4 5; do
+        "$PX4_BIN/px4-commander" mode posctl >/dev/null 2>&1
+        sleep 1
+        if [ "$(field vehicle_status nav_state)" = "2" ]; then
+            log "in Position mode: fly with the sticks (QGC joystick); the gimbal pitch is on Aux 1"
+            exit 0
+        fi
+    done
+    log "Position mode refused (no stick input?): enable QGC's virtual joystick or a USB joystick," \
+        "then pick Position in QGC. The drone holds position meanwhile."
+    exit 1
+fi
 
 # Offboard can only be entered while offboard_control_mode is streaming (the MPC sends it at 50 Hz).
 log "waiting for the MPC's offboard_control_mode stream..."

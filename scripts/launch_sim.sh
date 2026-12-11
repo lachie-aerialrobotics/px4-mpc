@@ -8,6 +8,7 @@
 #   --speed N   run the simulation N times faster than real time (PX4_SIM_SPEED_FACTOR).
 #               Fine for the MPC up to ~4 (everything runs on sim time); see CLAUDE.md.
 #   --world W   Gazebo world (PX4_GZ_WORLD): default, or sea (water surface for the whale sim)
+#   --no-video  don't stream the Gazebo camera to QGC on Windows (UDP 5600)
 # From Windows/Claude: wt.exe -w new --title "PX4 SITL x500" wsl.exe -d Ubuntu-22.04 -- /home/lachie/px4_ws/launch_sim.sh
 # Stop with `shutdown` at the pxh> prompt (or Ctrl+C): Gazebo and this window close too.
 # Note: don't edit this file while a sim launched from it is running (bash reads scripts as it goes).
@@ -18,6 +19,7 @@ while [ $# -gt 0 ]; do
         --speed) [ "$2" != 1 ] && export PX4_SIM_SPEED_FACTOR="$2"; shift 2 ;;
         --model) MODEL_ARG="$2"; shift 2 ;;
         --world) export PX4_GZ_WORLD="$2"; shift 2 ;;
+        --no-video) NO_VIDEO=1; shift ;;
         *) break ;;
     esac
 done
@@ -41,6 +43,9 @@ export PX4_PARAM_UXRCE_DDS_SYNCT=0
 export PX4_PARAM_COM_RCL_EXCEPT=4
 # Per-model parameter overrides (e.g. the real hover thrust): sim_models.sh
 sim_model_env "$MODEL"
+# --no-video: keep PX4's Gazebo camera stream (UDP 5600) off the Windows host, e.g. when
+# remora's camera_node sends its overlay stream to QGC there instead.
+[ "${NO_VIDEO:-0}" = 1 ] && export PX4_VIDEO_HOST_IP=127.0.0.1
 
 # Render Gazebo on the NVIDIA GPU instead of the integrated one (WSLg / d3d12).
 export MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA
@@ -75,6 +80,17 @@ STARTED_FLAG=$(mktemp -u /tmp/px4_sim_started.XXXXXX)
             touch "$STARTED_FLAG"
             sleep 3
             (cd "$PX4_BUILD" && ./bin/px4-mavlink start -x -u 14559 -r 4000000 -f -t "$WIN_HOST" -o 14550 >/dev/null 2>&1)
+            # Offboard link (MAVROS, udp 14540), applied once PX4 has finished booting (set
+            # earlier, it does not stick):
+            #  - data rate capped like the real drone's 921600-baud serial link to the companion
+            #    computer (~92 KB/s) instead of SITL's 4 MB/s, which made MAVROS cost ~1.7 cores;
+            #    PX4 scales its stream rates down to fit (the MPC uses XRCE, not this link);
+            #  - every rangefinder sample (10 Hz sensor) passed, not PX4's default 10 Hz
+            #    DISTANCE_SENSOR cap, which aliases it down to ~7 Hz.
+            (sleep 10 && cd "$PX4_BUILD" \
+                && ./bin/px4-mavlink stop -u 14580 >/dev/null 2>&1 && sleep 1 \
+                && ./bin/px4-mavlink start -x -u 14580 -r 92160 -f -m onboard -o 14540 >/dev/null 2>&1 \
+                && sleep 1 && ./bin/px4-mavlink stream -u 14580 -s DISTANCE_SENSOR -r 50 >/dev/null 2>&1) &
             while pgrep -x px4 >/dev/null; do sleep 2; done
             stop_gazebo
             exit 0
