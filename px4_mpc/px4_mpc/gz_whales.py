@@ -30,6 +30,8 @@ import re
 import threading
 import time
 
+import numpy as np
+
 from px4_mpc.whale_effects import FOAM_LEVELS, FOAM_PHASES, PUFF_GROW, PUFF_LEVELS
 
 # gz-msgs10's Python code needs the pure-Python protobuf backend with the newer protobuf in
@@ -126,6 +128,9 @@ class GzWhales:
         self.depth = {}  # whale index -> centre depth below the surface
         self.lock = threading.Lock()
         self.vehicle = None  # (x, y, z, yaw, sim time, wall time) true pose, ENU
+        self.vehicle_q = None  # (w, x, y, z) true attitude, body FLU -> world ENU
+        self.vehicle_v = np.zeros(3)  # true velocity (smoothed differences), ENU
+        self.darts_spawned = False
         self.subscribed = False
         self.next_try = 0.0
         self.actors = []      # whale index -> actor glb path (mesh whales)
@@ -176,8 +181,13 @@ class GzWhales:
                 with self.lock:
                     first = self.vehicle is None
                     stamp = msg.header.stamp.sec + 1e-9 * msg.header.stamp.nsec
+                    old = self.vehicle
                     self.vehicle = (pose.position.x, pose.position.y, pose.position.z, yaw,
                                     stamp, time.monotonic())
+                    self.vehicle_q = (q.w, q.x, q.y, q.z)
+                    if old is not None and stamp - old[4] > 1e-3:
+                        v = (np.array(self.vehicle[:3]) - np.array(old[:3])) / (stamp - old[4])
+                        self.vehicle_v += 0.5 * (v - self.vehicle_v)
                 if first:
                     self._info(f'whale_sim: true vehicle pose from Gazebo model "{pose.name}"')
                 return
@@ -189,6 +199,49 @@ class GzWhales:
         if v is None or time.monotonic() - v[5] > max_age:
             return None
         return v[:5]
+
+    def vehicle_state(self, max_age=1.0):
+        """True (position, body FLU -> ENU rotation matrix, velocity), or None if stale."""
+        with self.lock:
+            v, q, vel = self.vehicle, self.vehicle_q, self.vehicle_v.copy()
+        if v is None or q is None or time.monotonic() - v[5] > max_age:
+            return None
+        w, x, y, z = q
+        R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                      [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                      [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+        return np.array(v[:3]), R, vel
+
+    # -- darts (darts.py) ----------------------------------------------------------------------
+    def update_darts(self, names_sdf, poses):
+        """names_sdf: [(name, sdf)] of the dart pool (spawned parked, once); poses: darts.poses()."""
+        if not self.connect():
+            return
+        if not self.darts_spawned:
+            req = EntityFactory_V()
+            for name, sdf in names_sdf:
+                f = req.data.add()
+                f.name, f.sdf, f.allow_renaming = name, SDF_WRAP.format(sdf), False
+            self.node.request(f'/world/{self.world}/create_multiple', req, EntityFactory_V,
+                              Boolean, 5000)
+            self.darts_spawned = True
+        if not poses:
+            return
+        req = Pose_V()
+        for name, x, y, z, yaw, pitch, roll in poses:
+            if x is None:
+                x, y, z = PARK
+            p = req.pose.add()
+            p.name = name
+            p.position.x, p.position.y, p.position.z = x, y, z
+            cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+            cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+            cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+            p.orientation.w = cr * cp * cy + sr * sp * sy
+            p.orientation.x = sr * cp * cy - cr * sp * sy
+            p.orientation.y = cr * sp * cy + sr * cp * sy
+            p.orientation.z = cr * cp * sy - sr * sp * cy
+        self.node.request(f'/world/{self.world}/set_pose_vector', req, Pose_V, Boolean, 200)
 
     def _spawn(self, i, length, width):
         a, b = 0.5 * length / WATERLINE, 0.5 * width / WATERLINE

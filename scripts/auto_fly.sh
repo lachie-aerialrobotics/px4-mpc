@@ -8,15 +8,19 @@
 #        auto_fly.sh --position [timeout_s]: no MPC (the real remora drone's way of flying): take
 #        off with PX4's Takeoff mode, then switch to Position mode for the pilot's sticks (QGC
 #        virtual joystick or a USB joystick set up in QGC). Exit 0 once in Position mode.
-#        With --alt H, the takeoff goes to H m (MIS_TAKEOFF_ALT, restored afterwards); with
+#        With --alt H, the takeoff goes to H m (MIS_TAKEOFF_ALT, reset to its default afterwards)
+#        and the sticks can't interrupt it (COM_RC_OVERRIDE 0 during the climb); with
 #        --ready-file F, F is created once the drone hovers there (herelink_rc waits for it).
+#        --wait-file F: don't take off before F exists (whale_sim creates it once its Gazebo
+#        models are spawned: loading them stalls Gazebo, which must not happen mid-takeoff).
 
-POSITION=0; ALT=; READY_FILE=
+POSITION=0; ALT=; READY_FILE=; WAIT_FILE=
 while [ $# -gt 0 ]; do
     case "$1" in
         --position) POSITION=1; shift ;;
         --alt) ALT="$2"; shift 2 ;;
         --ready-file) READY_FILE="$2"; shift 2 ;;
+        --wait-file) WAIT_FILE="$2"; shift 2 ;;
         *) break ;;
     esac
 done
@@ -46,10 +50,25 @@ if [ $POSITION = 1 ]; then
         [ $SECONDS -ge $deadline ] && { log "timed out: preflight checks never passed"; exit 1; }
         sleep 1
     done
-    OLD_ALT=
+    OLD_OVERRIDE=
     if [ -n "$ALT" ]; then
-        OLD_ALT="$(field_param MIS_TAKEOFF_ALT)"
         "$PX4_BIN/px4-param" set MIS_TAKEOFF_ALT "$ALT" >/dev/null 2>&1
+        OLD_OVERRIDE="$(field_param COM_RC_OVERRIDE)"
+        "$PX4_BIN/px4-param" set COM_RC_OVERRIDE 0 >/dev/null 2>&1
+    fi
+    restore() {  # the takeoff's parameter changes, undone
+        [ -n "$ALT" ] && "$PX4_BIN/px4-param" reset MIS_TAKEOFF_ALT >/dev/null 2>&1
+        [ -n "$OLD_OVERRIDE" ] && "$PX4_BIN/px4-param" set COM_RC_OVERRIDE "$OLD_OVERRIDE" >/dev/null 2>&1
+        OLD_OVERRIDE=; ALT=
+    }
+    trap restore EXIT
+    if [ -n "$WAIT_FILE" ]; then
+        log "waiting for the whales to be spawned in Gazebo..."
+        until [ -e "$WAIT_FILE" ]; do
+            [ $SECONDS -ge $deadline ] && { log "timed out waiting for $WAIT_FILE"; exit 1; }
+            sleep 1
+        done
+        sleep 3
     fi
     # nav_state 17 = AUTO_TAKEOFF, 4 = AUTO_LOITER (Hold, once at MIS_TAKEOFF_ALT), 2 = POSCTL
     until [ "$(field vehicle_status arming_state)" = "2" ]; do
@@ -58,12 +77,20 @@ if [ $POSITION = 1 ]; then
         sleep 2
     done
     log "taking off..."
-    until [ "$(field vehicle_status nav_state)" = "4" ]; do
+    while :; do
+        nav="$(field vehicle_status nav_state)"
+        [ "$nav" = 4 ] && break
+        if [ -n "$nav" ] && [ "$nav" != 17 ]; then  # the pilot took over (e.g. sticks moved)
+            restore
+            [ -n "$READY_FILE" ] && touch "$READY_FILE"
+            log "takeoff interrupted (nav_state $nav): the pilot has the drone"
+            exit 0
+        fi
         [ $SECONDS -ge $deadline ] && { log "timed out: takeoff did not finish"; exit 1; }
         sleep 1
     done
     log "at takeoff altitude${ALT:+ ($ALT m)} (Hold); switching to Position mode..."
-    [ -n "$OLD_ALT" ] && "$PX4_BIN/px4-param" set MIS_TAKEOFF_ALT "$OLD_ALT" >/dev/null 2>&1
+    restore
     for _ in 1 2 3 4 5; do
         "$PX4_BIN/px4-commander" mode posctl >/dev/null 2>&1
         sleep 1

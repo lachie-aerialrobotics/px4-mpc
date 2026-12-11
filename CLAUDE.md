@@ -727,6 +727,26 @@ The user's real Herelink flies the sim, as on the real drone:
   until PX4's preflight checks pass and, with --fly, until auto_fly creates `~/px4_ws/.sim_airborne`,
   so the pilot picks the drone up hovering (no boot warnings or takeoff on the Herelink).
 
+## Biopsy darts and tether (added 2026-12-12): `px4_mpc/darts.py`, stepped by whale_sim
+- Trigger (MAVROS `/mavros/rc/in` ch16 > 1900) with the safety off (ch14 <= 1900, remora's red
+  reticle) fires a dart from the x500_siyi `launcher_link` (remora's `launcher` TF: 0.1 m left,
+  67 deg down; tube visual only). Any number per flight; pool of 10 darts, oldest reused.
+- Darts are 2x real size (40 x 300 mm) and half speed (25 m/s) to be visible on the video. Launch
+  angle 63.7 deg (param `dart_angle_deg`, settable live) so a ballistic dart lands on remora's
+  straight-line reticle from 20 m. Kinematic (no Gazebo physics): ray tests against the whales'
+  posed meshes; a whale hit bounces it 2.4-4 m up, then it floats; a sea hit floats it.
+- Tether: 12 m neon-yellow, newest dart only (firing cuts the old one), position-based-dynamics
+  chain of 0.25 m links (~2.5 ms/frame, unconditionally stable); taut at 12 m it catches the
+  dart (from 20 m it can't reach the water: fly below ~10 m); on the water line pays out to
+  12 m, then tows. Spool ch15 held reels in at 1 m/s; at the muzzle the dart is stowed.
+- whale_sim catches dart errors (darts disabled, whales keep running).
+- Takeoff waits for whale_sim's `~/px4_ws/.whales_spawned` (actor loading stalls Gazebo; taking
+  off during it once ended in a NaN termination). During the auto climb COM_RC_OVERRIDE is 0
+  (sticks can't take over); afterwards it is restored and MIS_TAKEOFF_ALT reset to default.
+- Gimbal (siyi_a8_mini): commanded pitch capped at 90 deg down from the horizon (siyi_sim), but
+  the pitch joint reaches 135 deg down from the body, so stabilization holds straight down
+  through nose-up tilt, like the real A8.
+
 ## Sea visuals (added 2026-12-11)
 - **Whales:** 6 by default, total length uniform in 10-17 m (`length_min`/`length_max`). Rigged
   blue_whale mesh via `whale_mesh.py`, no shadows. Gazebo can't deform a static mesh, so poses

@@ -117,6 +117,10 @@ fi
 # Herelink pick-up in flight: herelink_rc holds telemetry/video until auto_fly creates this file.
 READY_FILE="$HOME/px4_ws/.sim_airborne"
 rm -f "$READY_FILE"
+# whale_sim creates this once its Gazebo models are spawned; the takeoff waits for it
+SPAWNED_FILE="$HOME/px4_ws/.whales_spawned"
+rm -f "$SPAWNED_FILE"
+[ $WHALES = 1 ] && MPC_ARGS+=(whale_spawned_file:="$SPAWNED_FILE")
 [ $REAL = 1 ] && [ $FLY = 1 ] && [ $HERELINK = 1 ] && MPC_ARGS+=(herelink_ready_file:="$READY_FILE")
 
 cd /mnt/c || exit 1
@@ -131,6 +135,7 @@ wt.exe -w new --title "Sim" wsl.exe -d "$DISTRO" -- "$SCRIPTS/launch_sim.sh" "${
 if [ $FLY = 1 ]; then
     # Detached, so it keeps going after this launcher (or the terminal that ran it) exits.
     FLY_ARGS=(180); [ $REAL = 1 ] && FLY_ARGS=(--position --alt "$START_ALT" --ready-file "$READY_FILE" 180)
+    [ $REAL = 1 ] && [ $WHALES = 1 ] && FLY_ARGS=(--wait-file "$SPAWNED_FILE" "${FLY_ARGS[@]}")
     setsid nohup "$SCRIPTS/auto_fly.sh" "${FLY_ARGS[@]}" >"$HOME/px4_ws/auto_fly.log" 2>&1 < /dev/null &
     echo "auto-fly started: takes off once everything is ready (log: ~/px4_ws/auto_fly.log)"
 fi

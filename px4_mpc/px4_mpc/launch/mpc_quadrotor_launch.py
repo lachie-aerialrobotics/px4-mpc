@@ -140,13 +140,15 @@ def generate_launch_description():
         DeclareLaunchArgument('sea_lighting', default_value='false'),
         DeclareLaunchArgument('herelink', default_value='false'),
         DeclareLaunchArgument('herelink_ready_file', default_value=''),
+        DeclareLaunchArgument('whale_spawned_file', default_value=''),
         Node(
             package='px4_mpc',
             executable='herelink_rc',
             name='herelink_rc',
             output='screen',
             emulate_tty=True,
-            parameters=[{'ready_file': LaunchConfiguration('herelink_ready_file')}],
+            parameters=[{'ready_file': ParameterValue(LaunchConfiguration('herelink_ready_file'),
+                                                       value_type=str)}],
             condition=IfCondition(LaunchConfiguration('herelink')),
         ),
         Node(
@@ -169,7 +171,8 @@ def generate_launch_description():
                 'scenario': LaunchConfiguration('whale_scenario'),
                 'num_whales': ParameterValue(LaunchConfiguration('whale_count'), value_type=int),
                 'seed': ParameterValue(LaunchConfiguration('whale_seed'), value_type=int),
-                'gazebo': ParameterValue(LaunchConfiguration('whale_gazebo'), value_type=bool)}],
+                'gazebo': ParameterValue(LaunchConfiguration('whale_gazebo'), value_type=bool),
+                'spawned_file': ParameterValue(LaunchConfiguration('whale_spawned_file'), value_type=str)}],
             condition=IfCondition(LaunchConfiguration('whales')),
         ),
         Node(

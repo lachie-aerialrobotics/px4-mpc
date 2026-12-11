@@ -64,7 +64,8 @@ import numpy as np
 import rclpy
 from scipy.ndimage import binary_erosion
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy
+from rclpy.qos import (QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy, QoSDurabilityPolicy,
+                       qos_profile_sensor_data)
 from geometry_msgs.msg import Point, Pose, PoseArray
 from nav_msgs.msg import OccupancyGrid
 from visualization_msgs.msg import Marker, MarkerArray
@@ -76,6 +77,11 @@ from px4_mpc.whale_mesh import WhaleMesh
 from px4_mpc.whale_actor import (CLIP_DEFAULTS, clip_frames, clip_layout, clip_time, clip_tracks,
                                   turn_level, turn_value, write_actor_glb)
 from px4_mpc.whale_effects import FOAM_CRUISE, Blows, Foam
+from px4_mpc.darts import Darts
+try:
+    from mavros_msgs.msg import RCIn
+except ImportError:  # no MAVROS: no trigger, no darts
+    RCIn = None
 
 DEFAULT_MODEL = os.path.expanduser(
     '~/px4_ws/PX4-remora-wt/Tools/simulation/gz/models/blue_whale/meshes/blue_whale.glb')
@@ -415,6 +421,19 @@ class WhaleSim(Node):
             'camera_hfov_deg': 80.0, 'camera_aspect': 16.0 / 9.0, 'line_angle_deg': 70.0,
             'camera_max_range': 60.0, 'resolution': 0.15, 'rate': 10.0,
             'gazebo': True, 'gazebo_rate': 20.0, 'gz_world': '', 'gz_model': 'auto',
+            # Biopsy darts (darts.py), fired by remora's trigger (RC channel, MAVROS /mavros/rc/in)
+            # with the safety off (remora's red reticle); launcher as remora's launcher_tf
+            # created once the whales (and effects, darts) are spawned in Gazebo: auto_fly.sh waits
+            # for it, as loading the actors stalls Gazebo for seconds (bad during a takeoff)
+            'spawned_file': '',
+            'darts': True, 'dart_count': 10, 'dart_speed': 25.0,  # half the real 50 m/s, to be seen
+            # launch angle below the body's horizontal: remora's launcher_tf says 67 deg, but it
+            # aims along a straight line; 63.7 deg puts a 25 m/s dart on that line's aim point
+            # from 20 m (within 0.3 m from 10-20 m). Settable live (ros2 param set).
+            'dart_angle_deg': 63.7,
+            'dart_offset_y': 0.1, 'dart_bounce': 4.0, 'dart_drag': 0.0,
+            'dart_safety_channel': 14, 'dart_trigger_channel': 16, 'dart_threshold': 1900,
+            'dart_spool_channel': 15,  # held: the tether reels in (remora's spool switch)
             'whale_shape': 'auto', 'whale_model': DEFAULT_MODEL, 'whale_length': 9.0,
             'bend_levels': 17, 'swim_phases': 20, 'turn_levels': 5, 'swim_amplitude': 0.5,
             'swim_bend': -0.3,
@@ -508,6 +527,17 @@ class WhaleSim(Node):
                            int(P['blow_puffs']),
                            (P['wind_speed'] * math.cos(wind), P['wind_speed'] * math.sin(wind)))
         self.fx_t = None
+        self.darts = None
+        self.dart_t = None
+        self.trigger_was = None
+        self.fire_pending = 0
+        self.spool = False
+        if P['darts'] and P['gazebo'] and RCIn is not None:
+            self.darts = Darts(np.random.default_rng(int(P['seed']) + 11), int(P['dart_count']),
+                               P['dart_speed'], P['dart_angle_deg'], (0.0, P['dart_offset_y'], 0.0),
+                               P['dart_bounce'], P['dart_drag'], self.get_logger())
+            self.create_subscription(RCIn, '/mavros/rc/in', self.rc_cb, qos_profile_sensor_data)
+            self.add_on_set_parameters_callback(self.dart_params)
         self.create_timer(1.0 / P['rate'], self.step)
         self.gz = None
         if P['gazebo']:
@@ -538,6 +568,69 @@ class WhaleSim(Node):
         q = msg.q
         q_enu = np.array([q[0] + q[3], q[1] + q[2], q[1] - q[2], q[0] - q[3]])
         self.attitude = q_enu / np.linalg.norm(q_enu)
+
+    def dart_params(self, params):
+        from rcl_interfaces.msg import SetParametersResult
+        for prm in params:
+            if prm.name == 'dart_angle_deg':
+                a = math.radians(float(prm.value))
+                self.darts.dir_body = np.array([math.cos(a), 0.0, -math.sin(a)])
+                self.get_logger().info(f'dart launch angle now {float(prm.value):.1f} deg')
+            elif prm.name == 'dart_speed':
+                self.darts.speed = float(prm.value)
+        return SetParametersResult(successful=True)
+
+    def rc_cb(self, msg):
+        """remora's rule (hud_node): safe while the safety channel is above the threshold; a
+        trigger press (channel rising above it) with the safety off fires one dart."""
+        c = self.cfg
+        ch = msg.channels
+        if len(ch) < max(c['dart_safety_channel'], c['dart_trigger_channel']):
+            return
+        safe = ch[c['dart_safety_channel'] - 1] > c['dart_threshold']
+        trigger = ch[c['dart_trigger_channel'] - 1] > c['dart_threshold']
+        if trigger and self.trigger_was is False:
+            if safe:
+                self.get_logger().info('trigger pressed with the safety on: no dart')
+            else:
+                self.fire_pending += 1
+        self.trigger_was = trigger
+        sc = c['dart_spool_channel']
+        self.spool = len(ch) >= sc and ch[sc - 1] > c['dart_threshold']
+
+    def whale_tris(self, p, radius):
+        """[(whale index, world triangles)] of the mesh whales within reach of p."""
+        out = []
+        if self.mesh is None:
+            return out
+        for i, w in enumerate(self.whales):
+            mp = getattr(w, 'mesh_pose', None)
+            if mp is None:
+                continue
+            reach = radius + 0.6 * self.mesh.length * w.scale
+            if math.hypot(p[0] - w.p[0], p[1] - w.p[1]) > reach or p[2] - w.z > reach:
+                continue
+            V = self.mesh.posed(mp[0], w.p[0], w.p[1], w.z, w.heading, w.pitch, w.scale, mp[1])
+            out.append((i, V[self.mesh._all_faces]))
+        return out
+
+    def dart_step(self, t):
+        if self.darts is None or self.gz is None:
+            return
+        dt = min(max(t - self.dart_t, 0.0), 0.2) if self.dart_t is not None else 0.0
+        self.dart_t = t
+        while self.fire_pending:
+            self.fire_pending -= 1
+            state = self.gz.vehicle_state()
+            if state is None:
+                self.get_logger().warn('trigger pressed, but no true vehicle pose: no dart')
+                continue
+            self.darts.fire(t, *state)
+        if dt > 0.0:
+            state = self.gz.vehicle_state()
+            muzzle = self.darts.muzzle(state[0], state[1]) if state is not None else None
+            self.darts.step(dt, self.whale_tris, muzzle, self.spool)
+        self.gz.update_darts(self.darts.models(), self.darts.poses())
 
     def pos_cb(self, msg):
         self.position = np.array([msg.y, msg.x, -msg.z])
@@ -583,6 +676,19 @@ class WhaleSim(Node):
                 states.append((x, y, w.z, yaw, w.pitch, roll) + clip_time(self.clip, sw.anim))
             self.gz.update_meshes(t, states, [w.scale for w in self.whales], foams, puffs,
                                   self.blows.size if self.cfg['effects'] else None)
+            try:
+                self.dart_step(t)
+            except Exception as e:  # a dart bug must never take the whales down with it
+                import traceback
+                self.get_logger().error(f'darts disabled after an error: {e}\n'
+                                        + traceback.format_exc())
+                self.darts = None
+            if self.cfg['spawned_file'] and self.gz.spawned and not getattr(self, 'told', False):
+                if (not self.cfg['effects'] or self.gz.fx_ready) and (
+                        self.darts is None or self.gz.darts_spawned):
+                    open(os.path.expanduser(self.cfg['spawned_file']), 'w').close()
+                    self.told = True
+                    self.get_logger().info('whale_sim: everything spawned in Gazebo')
         else:
             self.gz.update([(x, y, w.heading, w.length, w.width)
                             for (x, y), w in zip(poses, self.whales)])
@@ -651,6 +757,7 @@ class WhaleSim(Node):
                 self.vertical(w, t, held)
                 pose, roll = w.swimming.update(t, 0.0 if held else w.speed, w.turn_rate, w.bend,
                                                w.scale)
+                w.mesh_pose = (pose, roll)  # for the darts' hit test
                 w.footprint = self.mesh.footprint(pose, w.p[0], w.p[1], w.z, w.heading, w.pitch,
                                                   w.scale, res, float(self.cfg['visible_depth']),
                                                   roll)
