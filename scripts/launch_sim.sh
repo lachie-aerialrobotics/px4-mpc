@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch PX4 SITL with a Gazebo (gz) model (default x500), plus QGroundControl on Windows.
+# Launch PX4 SITL with a Gazebo (gz) model (default x500); with --qgc also QGroundControl on Windows.
 # Lives in px4-mpc/scripts/ (backed up in git); ~/px4_ws/launch_sim.sh is a symlink to it.
 # Usage: ~/px4_ws/launch_sim.sh [--headless] [--speed N] [--model M] [--world W] [model]
 #   model: x500 (default) or tricopter_base (gz_ prefix optional); see sim_models.sh
@@ -9,6 +9,8 @@
 #               Fine for the MPC up to ~4 (everything runs on sim time); see CLAUDE.md.
 #   --world W   Gazebo world (PX4_GZ_WORLD): default, or sea (water surface for the whale sim)
 #   --no-video  don't stream the Gazebo camera to QGC on Windows (UDP 5600)
+#   --qgc       also open QGroundControl on Windows (not by default: the Herelink is the GCS;
+#               PX4's link to the Windows host stays up, so QGC opened by hand still connects)
 # From Windows/Claude: wt.exe -w new --title "PX4 SITL x500" wsl.exe -d Ubuntu-22.04 -- /home/lachie/px4_ws/launch_sim.sh
 # Stop with `shutdown` at the pxh> prompt (or Ctrl+C): Gazebo and this window close too.
 # Note: don't edit this file while a sim launched from it is running (bash reads scripts as it goes).
@@ -20,6 +22,7 @@ while [ $# -gt 0 ]; do
         --model) MODEL_ARG="$2"; shift 2 ;;
         --world) export PX4_GZ_WORLD="$2"; shift 2 ;;
         --no-video) NO_VIDEO=1; shift ;;
+        --qgc) OPEN_QGC=1; shift ;;
         *) break ;;
     esac
 done
@@ -30,7 +33,7 @@ MODEL="$(sim_model_name "${MODEL_ARG:-${1:-x500}}")"
 
 source /opt/ros/humble/setup.bash
 
-PX4_DIR="$HOME/px4_ws/PX4-Autopilot-AAM"
+PX4_DIR="${PX4_DIR:-$HOME/px4_ws/PX4-remora-wt}"   # REMORA firmware tree (branch remora_sim); override with PX4_DIR=...
 PX4_BUILD="$PX4_DIR/build/px4_sitl_default"
 QGC_EXE='C:\Program Files\QGroundControl\QGroundControl.exe'
 
@@ -55,9 +58,9 @@ if ! pgrep -x px4 >/dev/null; then
     rm -f /tmp/px4-sock-* /tmp/px4_lock-*
 fi
 
-# Open QGroundControl on Windows unless it's already running.
+# With --qgc, open QGroundControl on Windows unless it's already running.
 # Backgrounded: `cmd.exe /c start` does not return until QGC closes.
-if ! tasklist.exe /FI "IMAGENAME eq QGroundControl.exe" 2>/dev/null | grep -qi qgroundcontrol; then
+if [ "${OPEN_QGC:-0}" = 1 ] && ! tasklist.exe /FI "IMAGENAME eq QGroundControl.exe" 2>/dev/null | grep -qi qgroundcontrol; then
     (cd /mnt/c && cmd.exe /c start "" "$QGC_EXE" </dev/null >/dev/null 2>&1 &)
 fi
 

@@ -4,8 +4,10 @@
 Behaves like the real SIYI with SBUS straight into the gimbal (independent of PX4):
   * the camera is held level in roll, its yaw follows the vehicle heading (centred), and its pitch
     is held against the horizon;
-  * the pilot steers pitch as a rate from an RC channel (PX4 manual_control_setpoint aux1 by
-    default, e.g. a QGC joystick axis); an optional second channel steers yaw;
+  * the pilot steers pitch as a rate: from the Herelink's gimbal wheel when herelink_rc runs
+    (SBUS2 straight from the air unit, as on the real drone; /herelink/sbus2), otherwise from an
+    RC channel (PX4 manual_control_setpoint aux1 by default, e.g. a QGC joystick axis); an
+    optional second channel steers yaw;
   * stabilization runs on the vehicle's true attitude at 200 Hz (Gazebo odometry), driving stiff
     velocity-controlled joints, so the footage stays steady like the real gimbal's IMU loop.
 
@@ -15,12 +17,13 @@ Behaves like the real SIYI with SBUS straight into the gimbal (independent of PX
 
 Topics: Gazebo /model/<model>/siyi_odom (in), /model/<model>/command/siyi_{yaw,roll,pitch} (out),
 camera_topic + /image (in, for RTSP);
-ROS /fmu/out/manual_control_setpoint (in), /siyi/attitude (out, geometry_msgs/Vector3 in degrees,
+ROS /herelink/sbus2 and /fmu/out/manual_control_setpoint (in), /siyi/attitude (out, geometry_msgs/Vector3 in degrees,
 SIYI convention: x = roll, y = pitch (negative = down), z = yaw relative to the vehicle).
 """
 import math
 import os
 import threading
+import time
 
 import numpy as np
 
@@ -34,6 +37,7 @@ import rclpy  # noqa: E402
 from rclpy.node import Node  # noqa: E402
 from rclpy.qos import qos_profile_sensor_data  # noqa: E402
 from geometry_msgs.msg import Vector3  # noqa: E402
+from std_msgs.msg import UInt16MultiArray  # noqa: E402
 from px4_msgs.msg import ManualControlSetpoint  # noqa: E402
 
 from px4_mpc.siyi_emulator import SiyiSdkServer, RtspH265Server  # noqa: E402
@@ -72,6 +76,11 @@ class SiyiSim(Node):
         self.pitch_channel = p('pitch_channel', 'aux1').value  # '' = no pitch steering
         self.yaw_channel = p('yaw_channel', '').value  # '' = yaw stays centred
         self.invert_pitch = p('invert_pitch', False).value
+        # Herelink gimbal wheel: SBUS2 channel (1-based; 0 = off), spring-centred at 1024
+        self.sbus_channel = p('sbus_pitch_channel', 1).value
+        self.invert_sbus = p('invert_sbus_pitch', False).value
+        self.sbus_t = None  # wall time of the last SBUS2 frame (it wins over aux1 while fresh)
+        self.sbus_rate = 0.0
         camera_topic = p('camera_topic', '').value.rstrip('/')
         sdk_port = p('sdk_port', 37260).value
         rtsp_port = p('rtsp_port', 8554).value
@@ -92,6 +101,8 @@ class SiyiSim(Node):
         self.att_pub = self.create_publisher(Vector3, '/siyi/attitude', 10)
         self.create_subscription(ManualControlSetpoint, '/fmu/out/manual_control_setpoint',
                                  self.rc_cb, qos_profile_sensor_data)
+        if self.sbus_channel:
+            self.create_subscription(UInt16MultiArray, '/herelink/sbus2', self.sbus_cb, 10)
         self.create_timer(0.02, self.publish_attitude)
 
         self.gz = GzNode()
@@ -111,7 +122,7 @@ class SiyiSim(Node):
                                               if camera_topic else ' (no camera_topic: no RTSP)'))
         self.get_logger().info(
             f'SIYI gimbal sim on {self.model}: pitch {math.degrees(self.pitch):.0f} deg down, '
-            f'pitch rate from {self.pitch_channel or "nothing"}, yaw from {self.yaw_channel or "nothing (centred)"}')
+            f'pitch rate from ' + (f'Herelink SBUS2 ch{self.sbus_channel}, else ' if self.sbus_channel else '') + f'{self.pitch_channel or "nothing"}, yaw from {self.yaw_channel or "nothing (centred)"}')
 
     def _axis(self, msg, name):
         if not name:
@@ -131,6 +142,16 @@ class SiyiSim(Node):
             self.pitch_rate = -up * self.max_rate  # stick up -> camera up (less down)
             self.yaw_rate = self._axis(msg, self.yaw_channel) * self.max_rate
 
+    def sbus_cb(self, msg):
+        if len(msg.data) < self.sbus_channel:
+            return
+        v = (msg.data[self.sbus_channel - 1] - 1024) / 660.0  # SBUS 364..1684 -> -1..1
+        v = 0.0 if abs(v) < self.deadband else max(-1.0, min(1.0, v))
+        up = v * (-1 if self.invert_sbus else 1)
+        with self.lock:
+            self.sbus_t = time.monotonic()
+            self.sbus_rate = -up * self.max_rate
+
     def odom_cb(self, msg):
         t = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
         q = msg.pose.orientation
@@ -140,9 +161,13 @@ class SiyiSim(Node):
             self.last_t = t
             p0, y0 = self.pitch, self.yaw_offset
             # RC sticks win over SDK speed; an SDK target (set angles / centre) slews at max rate
-            pr = self.pitch_rate or self.sdk_pitch_rate
+            if self.sbus_t is not None and time.monotonic() - self.sbus_t < 0.5:
+                rc_pitch = self.sbus_rate  # Herelink wheel (SBUS into the gimbal)
+            else:
+                rc_pitch = self.pitch_rate
+            pr = rc_pitch or self.sdk_pitch_rate
             yr = self.yaw_rate or self.sdk_yaw_rate
-            if (self.pitch_rate or self.yaw_rate) and self.target is not None:
+            if (rc_pitch or self.yaw_rate) and self.target is not None:
                 self.target = None
             if self.target is not None and not (pr or yr):
                 step = self.max_rate * dt

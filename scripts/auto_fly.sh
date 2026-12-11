@@ -12,7 +12,7 @@
 POSITION=0
 [ "${1:-}" = --position ] && { POSITION=1; shift; }
 TIMEOUT="${1:-120}"
-PX4_BIN="$HOME/px4_ws/PX4-Autopilot-AAM/build/px4_sitl_default/bin"
+PX4_BIN="${PX4_DIR:-$HOME/px4_ws/PX4-remora-wt}/build/px4_sitl_default/bin"
 
 log() { echo "[auto_fly] $*"; }
 field() {  # field <topic> <name>: latest value of one uORB field, via the PX4 client

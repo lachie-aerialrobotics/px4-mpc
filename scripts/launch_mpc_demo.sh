@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Launch the full px4-mpc demo in one Windows Terminal window with three tabs:
-#   Sim         PX4 SITL + Gazebo x500 + QGroundControl (launch_sim.sh)
+#   Sim         PX4 SITL + Gazebo x500 (+ QGroundControl with --qgc) (launch_sim.sh)
 #   XRCE Agent  PX4 <-> ROS 2 bridge (run_xrce_agent.sh)
 #   MPC         MPC node + RViz (run_mpc.sh)
 # Stop everything with stop_mpc_demo.sh.
@@ -11,7 +11,7 @@
 #              joystick set up in QGC (sticks reach the MPC via PX4's manual_control_setpoint)
 #   --ground-target  the MPC with the body-line ground-target constraint (mpc_ground_target),
 #              flown with the sticks: right stick moves the target circle, yaw turns it
-#   --whales [N]  also run whale_sim: N (default 6) simulated whales whose ground masks
+#   --whales [N]  also run whale_sim: N (default 4) adult whales (plus 2 calves) whose ground masks
 #              (/whale/ground_mask) the ground-target circle can lock onto (implies --ground-target).
 #              The whales also appear in Gazebo (3D whales); implies --world sea and, unless
 #              --model is given, --model x500_siyi (remora drone: SIYI-like gimbal camera, pitch
@@ -23,30 +23,41 @@
 #              targeting overlay streamed to QGC (UDP h.264, port 5600, like the Herelink) in
 #              place of the plain Gazebo camera. Add --whales for whales to aim at.
 #              Needs: sudo ip addr add 192.168.144.25/32 dev lo (the SIYI's address, once per WSL boot).
+#   --herelink fly with a Herelink controller over Wi-Fi: set it to dual control, secondary, with this
+#              PC (Wi-Fi IP) as the main. scripts/herelink_bridge.py runs on Windows (advertises the PC,
+#              forwards its RC to WSL; log %TEMP%\herelink_bridge.log), herelink_rc sends the sticks and
+#              switches to PX4 as RC with the real remora drone's RC parameters
+#              (px4_mpc/config/remora_rc.params: flight mode ch6, kill ch7, return ch8), and the gimbal
+#              wheel steers the SIYI's pitch. herelink_rc also opens PX4 telemetry to the Herelink's QGC
+#              (vehicle on its screen, its buttons such as toggle arm) and, with --real, relays remora's
+#              overlay to it (Herelink QGC video source: UDP h.264, port 5600). Best with --real.
 #   --world W  Gazebo world: default, or sea (blue water surface)
 #   --fly  arm and switch to Offboard automatically once everything is ready, so the MPC takes
 #          off by itself (to ENU (0, 0, 3)). With --real: take off (PX4 Takeoff mode), then switch
 #          to Position mode. Progress is logged to ~/px4_ws/auto_fly.log.
 #   --gui  also show the Gazebo window (by default Gazebo is headless and RViz shows the vehicle).
+#   --qgc  also open QGroundControl on Windows (not by default).
 #   --no-rviz  don't open RViz or rqt_reconfigure (use with --gui: one 3D window keeps WSLg responsive).
 #   --no-rqt   don't open rqt_reconfigure.
 #   --speed N  run the simulation N times faster than real time (4 keeps the MPC at its 50 Hz).
 # Without --fly: arm + switch to Offboard yourself (QGC, or `commander mode offboard` then
 # `commander arm` at pxh>). The MPC only sends commands while PX4 is in Offboard mode.
 
-FLY=0; GUI=0; SPEED=1; MODEL=; WHALES=0; WORLD=; REAL=0; MPC_ARGS=()
+FLY=0; GUI=0; QGC=0; SPEED=1; MODEL=; WHALES=0; WORLD=; REAL=0; HERELINK=0; MPC_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --fly) FLY=1; shift ;;
         --joystick) MPC_ARGS+=(trajectory:=joystick); shift ;;
         --ground-target) MPC_ARGS+=(controller:=mpc_ground_target trajectory:=ground_target); shift ;;
         --whales)
-            N=6; if [[ "${2:-}" =~ ^[0-9]+$ ]]; then N="$2"; shift; fi; shift
+            N=4; if [[ "${2:-}" =~ ^[0-9]+$ ]]; then N="$2"; shift; fi; shift
             MPC_ARGS+=(controller:=mpc_ground_target trajectory:=ground_target whales:=true whale_count:=$N)
             WHALES=1; WORLD=${WORLD:-sea} ;;
         --real) REAL=1; WORLD=${WORLD:-sea}; MODEL=${MODEL:-x500_siyi}; shift ;;
+        --herelink) HERELINK=1; MPC_ARGS+=(herelink:=true); shift ;;
         --world) WORLD="$2"; shift 2 ;;
         --gui) GUI=1; shift ;;
+        --qgc) QGC=1; shift ;;
         --no-rviz) MPC_ARGS+=(rviz:=false); shift ;;
         --no-rqt) MPC_ARGS+=(reconfigure:=false); shift ;;
         --speed) SPEED="$2"; shift 2 ;;
@@ -66,13 +77,14 @@ DISTRO="${WSL_DISTRO_NAME:-Ubuntu-22.04}"
 # its Remote Desktop connection stop responding.
 SIM_ARGS=(--headless)
 [ $GUI = 1 ] && SIM_ARGS=()
+[ $QGC = 1 ] && SIM_ARGS+=(--qgc)
 SIM_ARGS+=(--speed "$SPEED" --model "$MODEL")
 [ -n "$WORLD" ] && SIM_ARGS+=(--world "$WORLD")
 source "$SCRIPTS/sim_models.sh"
 MPC_ARGS=($(sim_model_mpc_args "$(sim_model_name "$MODEL")") "${MPC_ARGS[@]}")
 CAMERA_TOPIC="$(sim_model_camera_topic "$(sim_model_name "$MODEL")" "${WORLD:-default}")"
 [ -n "$CAMERA_TOPIC" ] && MPC_ARGS+=(camera_topic:="$CAMERA_TOPIC")
-[ "$WORLD" = sea ] && MPC_ARGS+=(sea_lighting:=true)   # moving sun, clouds, glare
+[ "$WORLD" = sea ] && MPC_ARGS+=(sea_lighting:=true)   # random sun and clouds per run, glare
 NODES_TAB="MPC"
 if [ $REAL = 1 ]; then
     # No MPC: the other sim nodes (siyi_sim, whale_sim, clock, camera bridge, RViz) still run.
@@ -86,11 +98,22 @@ if [ $REAL = 1 ]; then
     fi
 fi
 
+if [ $HERELINK = 1 ]; then
+    # The bridge runs on Windows (WSL's NAT can't receive from the LAN); it forwards to this WSL.
+    WSL_IP="$(hostname -I | awk '{print $1}')"
+    WIN_TEMP="$(wslpath "$(cmd.exe /c 'echo %TEMP%' 2>/dev/null | tr -d '\r')")"
+    cp "$SCRIPTS/herelink_bridge.py" "$WIN_TEMP/herelink_bridge.py"
+    BRIDGE_PID="$(powershell.exe -NoProfile -Command "\$p = Start-Process py -ArgumentList '-3', \"\$env:TEMP\\herelink_bridge.py\", '$WSL_IP', '16666', \"\$env:TEMP\\herelink_bridge.log\" -WindowStyle Hidden -PassThru; \$p.Id" | tr -d '\r')"
+    echo "$BRIDGE_PID" > "$HOME/px4_ws/.herelink_bridge.pid"
+    echo "Herelink bridge started on Windows (PID $BRIDGE_PID), forwarding to $WSL_IP:16666"
+fi
+
 # Windows Terminal treats a standalone ";" argument as "next tab". Passed as its own
 # argument it reaches wt.exe intact; never embed ";" inside a tab's command.
 cd /mnt/c || exit 1
 REMORA_TAB=()
-[ $REAL = 1 ] && REMORA_TAB=(\; new-tab --title "remora" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_remora.sh")
+REMORA_ARGS=(); [ $HERELINK = 1 ] && REMORA_ARGS=(--herelink)
+[ $REAL = 1 ] && REMORA_TAB=(\; new-tab --title "remora" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_remora.sh" "${REMORA_ARGS[@]}")
 wt.exe -w new --title "Sim" wsl.exe -d "$DISTRO" -- "$SCRIPTS/launch_sim.sh" "${SIM_ARGS[@]}" \
     \; new-tab --title "XRCE Agent" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_xrce_agent.sh" \
     \; new-tab --title "$NODES_TAB" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_mpc.sh" "${MPC_ARGS[@]}" \

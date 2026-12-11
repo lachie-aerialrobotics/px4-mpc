@@ -13,7 +13,8 @@ Context for working on this repo inside the `~/px4_ws` ROS 2 workspace.
 
 ```
 ~/px4_ws/
-├── PX4-Autopilot-AAM/   # lachie-aerialrobotics/PX4-Autopilot-AAM (fork of PX4/PX4-Autopilot)
+├── PX4-remora-wt/       # the sim's firmware: git worktree of PX4-Autopilot-AAM on branch remora_sim
+├── PX4-Autopilot-AAM/   # lachie-aerialrobotics/PX4-Autopilot-AAM (fork of PX4/PX4-Autopilot), nmp_mpc
 └── src/
     └── px4-mpc/         # this repo: lachie-aerialrobotics/px4-mpc (fork of DISCOWER/px4-mpc)
                          # scripts/launch_sim.sh <- symlinked as ~/px4_ws/launch_sim.sh
@@ -24,6 +25,13 @@ would otherwise make colcon try to build the firmware.
 
 ## Branches
 
+- **Sim firmware (since 2026-12-11): `remora_sim` in `~/px4_ws/PX4-remora-wt`** = the real drone's
+  firmware, REMORA-AAD/PX4-Autopilot `remora` (PX4 v1.16 + the user's MAVLink stream changes and
+  a 4th instance; remote `remora` in PX4-Autopilot-AAM), with our sim commits from `nmp_mpc`
+  cherry-picked on top (GPS model, gimbal, x500_siyi, GstCameraSystem fix, whale actors, gz models).
+  The scripts take the tree from `PX4_DIR` (default `~/px4_ws/PX4-remora-wt`); px4_msgs is synced
+  to it (v1.16). `PX4_DIR=~/px4_ws/PX4-Autopilot-AAM` runs the old `nmp_mpc` firmware (resync
+  px4_msgs first). Git refuses to move this worktree (it has submodules).
 - PX4-Autopilot-AAM: `nmp_mpc`, branched from `sim-fixes-ign`. Do not use `main`:
   it predates the gz simulation folder and cannot run the x500.
 - px4-mpc: `nmp_mpc`, branched from `master`.
@@ -35,7 +43,8 @@ Use the gz **x500** (`gz_x500`), not the Gazebo Classic iris.
 Launch with `~/px4_ws/launch_sim.sh`, a symlink to this repo's `scripts/launch_sim.sh`
 (the script itself is version-controlled here). If the symlink is missing, recreate it:
 `ln -s src/px4-mpc/scripts/launch_sim.sh ~/px4_ws/launch_sim.sh` (run from `~/px4_ws`). It:
-- opens QGroundControl on Windows (`C:\Program Files\QGroundControl`) if it isn't running;
+- with `--qgc` only, opens QGroundControl on Windows (`C:\Program Files\QGroundControl`) if it
+  isn't running (the user asked for no laptop QGC by default: the Herelink is the GCS);
 - forces the NVIDIA GPU for Gazebo (`MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA`, also set in `~/.bashrc`);
 - clears a stale `/tmp/px4-sock-*` / `/tmp/px4_lock-*` left by a killed PX4 (otherwise the next PX4 won't start);
 - adds a MAVLink link from PX4 to the Windows host (`-t <default gateway> -o 14550`, local port 14559),
@@ -698,6 +707,21 @@ radar altimeter. The sim reproduces both so remora runs unchanged:
   `ctypes.CDLL('libgcc_s.so.1', RTLD_GLOBAL)` before importing gi (done in camera_node_sim).
 - The camera bridge to `/camera/image_raw` only runs with RViz. The user prefers demos without
   RViz (`--no-rviz`), since the laptop is CPU-bound.
+
+## Herelink controller (added 2026-12-11): `launch_mpc_demo.sh --real --whales --herelink --no-rviz`
+The user's real Herelink flies the sim, as on the real drone:
+- The Herelink is in dual control as the **secondary**, with the laptop as its main.
+  `scripts/herelink_bridge.py` runs on Windows (WSL NAT can't do LAN/mDNS). It advertises the
+  laptop as a Herelink main and forwards its SBUS packets (UDP 16666) to WSL.
+- `herelink_rc` (px4_mpc) sends SBUS1 to PX4 as RC (RC_CHANNELS_OVERRIDE on port 14280). PX4
+  applies the real drone's RC calibration and mapping (`config/remora_rc.params`, from the
+  user's parameter export): RC only, as on the drone. SBUS2 steers the simulated SIYI, like the
+  real gimbal's direct SBUS input.
+- Telemetry: a PX4 link (UDP 14590 <-> Herelink 14550) in PX4's normal streams (the user's choice;
+  `telemetry_mode`). PX4 has no `-m normal`: omit -m.
+- Video: remora's overlay goes to 127.0.0.2:5600, and herelink_rc relays it to the Herelink's
+  UDP 5600 (and the laptop).
+- The sea world's origin is Exmouth Gulf, WA (-21.95, 114.22); it was PX4's Zurich default.
 
 ## Sea visuals (added 2026-12-11)
 - **Whales:** 6 by default, total length uniform in 10-17 m (`length_min`/`length_max`). Rigged

@@ -48,7 +48,7 @@ SCRIPTS="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "$SCRIPTS/sim_models.sh"
 MODEL="$(sim_model_name "$MODEL_ARG")"
 MPC_ARGS=($(sim_model_mpc_args "$MODEL") "${MPC_ARGS[@]}")
-PX4_DIR="$HOME/px4_ws/PX4-Autopilot-AAM"
+PX4_DIR="${PX4_DIR:-$HOME/px4_ws/PX4-remora-wt}"
 PX4_BUILD="$PX4_DIR/build/px4_sitl_default"
 LOG_DIR="$HOME/px4_ws/test_logs/$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$LOG_DIR"

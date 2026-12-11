@@ -95,8 +95,12 @@ def generate_launch_description():
       siyi (default false): run siyi_sim, the SIYI A8 mini-like gimbal of the x500_siyi model
                            (stabilization, pitch rate from RC aux1, SIYI SDK on UDP 37260 and
                            H.265 RTSP on rtsp://<host>:8554/main.264); the launch scripts set it.
-      sea_lighting (default false): run sea_lighting (moving sun, passing clouds, sun glare on
+      sea_lighting (default false): run sea_lighting (random sun and cloud cover per run, sun glare on
                            the sea world); the launch scripts set it with the sea world.
+      herelink (default false): run herelink_rc: the Herelink controller (forwarded by
+                           scripts/herelink_bridge.py on Windows) as PX4's RC, with the real
+                           drone's RC parameters, and its gimbal wheel steering siyi_sim
+                           (launch_mpc_demo.sh --herelink).
       reconfigure (default = rviz): open rqt_reconfigure, with sliders for every MPC tunable
                            (select /px4_mpc/mpc_quadrotor). Slider ranges come from PX4's
                            parameters, read by the MPC node at startup.
@@ -127,12 +131,21 @@ def generate_launch_description():
         DeclareLaunchArgument('drag_coefficient', default_value='0.0'),
         DeclareLaunchArgument('whales', default_value='false'),
         DeclareLaunchArgument('whale_scenario', default_value='random'),
-        DeclareLaunchArgument('whale_count', default_value='6'),
+        DeclareLaunchArgument('whale_count', default_value='4'),
         DeclareLaunchArgument('whale_seed', default_value='1'),
         DeclareLaunchArgument('whale_gazebo', default_value='true'),
         DeclareLaunchArgument('camera_topic', default_value=''),
         DeclareLaunchArgument('siyi', default_value='false'),
         DeclareLaunchArgument('sea_lighting', default_value='false'),
+        DeclareLaunchArgument('herelink', default_value='false'),
+        Node(
+            package='px4_mpc',
+            executable='herelink_rc',
+            name='herelink_rc',
+            output='screen',
+            emulate_tty=True,
+            condition=IfCondition(LaunchConfiguration('herelink')),
+        ),
         Node(
             package='px4_mpc',
             executable='siyi_sim',

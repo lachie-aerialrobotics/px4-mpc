@@ -15,6 +15,7 @@ setup(
         (os.path.join('share', package_name), glob(os.path.join('px4_mpc/launch', '*launch.[pxy][yma]*'))),
         # (os.path.join('share', package_name), glob('launch/*.[pxy][yma]*')),
         (os.path.join('share', package_name), glob(os.path.join('px4_mpc/config', '*.rviz'))),
+        (os.path.join('share', package_name), glob(os.path.join('px4_mpc/config', '*.params'))),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -34,6 +35,7 @@ setup(
                 'gz_clock_bridge = px4_mpc.gz_clock_bridge:main',
                 'siyi_sim = px4_mpc.siyi_sim:main',
             'sea_lighting = px4_mpc.sea_lighting:main',
+                'herelink_rc = px4_mpc.herelink_rc:main',
         ],
     },
 )

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Make ~/px4_ws/src/px4_msgs match the message definitions of the firmware in ~/px4_ws/PX4-Autopilot-AAM.
+# Make ~/px4_ws/src/px4_msgs match the message definitions of the firmware in $PX4_DIR (default ~/px4_ws/PX4-remora-wt, the REMORA firmware).
 # The AAM fork can carry custom uORB messages, so stock px4_msgs may not match it.
 # Rerun after switching firmware branches or changing messages, then rebuild px4_msgs.
 #
@@ -7,7 +7,7 @@
 set -euo pipefail
 
 WS="$HOME/px4_ws"
-FW="$WS/PX4-Autopilot-AAM"
+FW="${PX4_DIR:-$WS/PX4-remora-wt}"
 MSGS="$WS/src/px4_msgs"
 
 if [ ! -d "$MSGS" ]; then

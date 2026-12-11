@@ -8,5 +8,17 @@ source /opt/ros/humble/setup.bash
 source "$HOME/px4_ws/install/setup.bash"
 source "$HOME/remora_ws/install/setup.bash"
 
+if [ "${1:-}" = --herelink ]; then
+    # Overlay to herelink_rc's relay (127.0.0.2:5600), which sends it to the Herelink and QGC.
+    # Not 127.0.0.1: launch_sim.sh --no-video parks PX4's plain camera stream on 127.0.0.1:5600.
+    export REMORA_VIDEO_HOST=127.0.0.2; shift
+fi
+# camera_node opens the SIYI's RTSP stream once at startup and doesn't retry: wait for siyi_sim's
+# server (192.168.144.25:8554), plus a few seconds for its first frames.
+for _ in $(seq 1 120); do
+    timeout 1 bash -c 'exec 3<>/dev/tcp/192.168.144.25/8554' 2>/dev/null && break
+    sleep 1
+done
+sleep 5
 ros2 launch remora_targeting remora_sim_launch.py "$@"
 exit 0

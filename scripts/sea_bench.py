@@ -27,7 +27,7 @@ SKY = os.environ.get("SKY", "")
 INTENSITY = os.environ.get("INTENSITY", "1")
 SPEC = os.environ.get("SPEC", "0.271 0.271 0.271 1")
 SUN = os.environ.get('SUN', '0.001 0.625 -0.78')
-MODELS = '/home/lachie/px4_ws/PX4-Autopilot-AAM/Tools/simulation/gz/models'
+MODELS = '/home/lachie/px4_ws/PX4-remora-wt/Tools/simulation/gz/models'
 
 # whale meshes (neutral bend), once
 wdir = os.path.join(HERE, 'whale')
