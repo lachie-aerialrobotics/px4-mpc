@@ -6,7 +6,8 @@ Gazebo Harmonic (gz-sim 8) is not supported by the ros_gz_bridge packaged for RO
 Harmonic Python bindings (python3-gz-transport13, python3-gz-msgs10).
 
 Parameters:
-  gz_topic (str): gz clock topic, default /world/default/clock (PX4's default world).
+  gz_topic (str): gz clock topic; default '' = the first /world/<name>/clock that appears
+  (whichever world PX4 started: default, sea, ...).
 
 This node itself must run on wall time (use_sim_time false): it is the source of /clock.
 Gazebo must be reachable on the same GZ_IP / GZ_PARTITION as PX4 uses (GZ_IP=127.0.0.1).
@@ -20,6 +21,8 @@ import os
 # Must be set before anything imports protobuf; the clock messages are tiny, so speed is fine.
 os.environ.setdefault('PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION', 'python')
 
+import re
+
 import rclpy  # noqa: E402
 from rclpy.node import Node  # noqa: E402
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy  # noqa: E402
@@ -32,7 +35,7 @@ from gz.msgs10.clock_pb2 import Clock as GzClock  # noqa: E402
 class GzClockBridge(Node):
     def __init__(self):
         super().__init__('gz_clock_bridge')
-        self.declare_parameter('gz_topic', '/world/default/clock')
+        self.declare_parameter('gz_topic', '')
         self.gz_topic = self.get_parameter('gz_topic').value
 
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=10)
@@ -44,10 +47,16 @@ class GzClockBridge(Node):
         # Gazebo by looking for any /world/*/clock in `gz topic -l`, which also lists subscribers.
         # Subscribing early makes PX4 think Gazebo is already running, and it then waits forever.
         self.wait_timer = self.create_timer(0.5, self.try_subscribe)
-        self.get_logger().info(f'waiting for Gazebo to publish {self.gz_topic}')
+        self.get_logger().info(f'waiting for Gazebo to publish {self.gz_topic or "/world/*/clock"}')
 
     def try_subscribe(self):
-        if self.gz_topic not in self.gz_node.topic_list():
+        topics = self.gz_node.topic_list()
+        if not self.gz_topic:
+            found = [t for t in topics if re.match(r'^/world/[^/]+/clock$', t)]
+            if not found:
+                return
+            self.gz_topic = found[0]
+        elif self.gz_topic not in topics:
             return
         self.wait_timer.cancel()
         if not self.gz_node.subscribe(GzClock, self.gz_topic, self.on_gz_clock):

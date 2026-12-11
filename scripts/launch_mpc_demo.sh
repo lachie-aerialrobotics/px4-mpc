@@ -12,7 +12,9 @@
 #   --ground-target  the MPC with the body-line ground-target constraint (mpc_ground_target),
 #              flown with the sticks: right stick moves the target circle, yaw turns it
 #   --whales [N]  also run whale_sim: N (default 3) simulated whales whose ground masks
-#              (/whale/ground_mask) the ground-target circle can lock onto (implies --ground-target)
+#              (/whale/ground_mask) the ground-target circle can lock onto (implies --ground-target).
+#              The whales also appear in Gazebo (grey ellipsoids); implies --world sea.
+#   --world W  Gazebo world: default, or sea (blue water surface)
 #   --fly  arm and switch to Offboard automatically once everything is ready, so the MPC takes
 #          off by itself (to ENU (0, 0, 3)). Progress is logged to ~/px4_ws/auto_fly.log.
 #   --gui  also show the Gazebo window (by default Gazebo is headless and RViz shows the vehicle).
@@ -20,7 +22,7 @@
 # Without --fly: arm + switch to Offboard yourself (QGC, or `commander mode offboard` then
 # `commander arm` at pxh>). The MPC only sends commands while PX4 is in Offboard mode.
 
-FLY=0; GUI=0; SPEED=1; MODEL=x500; MPC_ARGS=()
+FLY=0; GUI=0; SPEED=1; MODEL=x500; WORLD=; MPC_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --fly) FLY=1; shift ;;
@@ -28,7 +30,9 @@ while [ $# -gt 0 ]; do
         --ground-target) MPC_ARGS+=(controller:=mpc_ground_target trajectory:=ground_target); shift ;;
         --whales)
             N=3; if [[ "${2:-}" =~ ^[0-9]+$ ]]; then N="$2"; shift; fi; shift
-            MPC_ARGS+=(controller:=mpc_ground_target trajectory:=ground_target whales:=true whale_count:=$N) ;;
+            MPC_ARGS+=(controller:=mpc_ground_target trajectory:=ground_target whales:=true whale_count:=$N)
+            WORLD=${WORLD:-sea} ;;
+        --world) WORLD="$2"; shift 2 ;;
         --gui) GUI=1; shift ;;
         --speed) SPEED="$2"; shift 2 ;;
         --model) MODEL="$2"; shift 2 ;;
@@ -44,6 +48,7 @@ DISTRO="${WSL_DISTRO_NAME:-Ubuntu-22.04}"
 SIM_ARGS=(--headless)
 [ $GUI = 1 ] && SIM_ARGS=()
 SIM_ARGS+=(--speed "$SPEED" --model "$MODEL")
+[ -n "$WORLD" ] && SIM_ARGS+=(--world "$WORLD")
 source "$SCRIPTS/sim_models.sh"
 MPC_ARGS=($(sim_model_mpc_args "$(sim_model_name "$MODEL")") "${MPC_ARGS[@]}")
 

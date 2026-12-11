@@ -20,6 +20,16 @@ Camera: pinhole, optical axis along the body line (line_angle_deg below the body
 the ground-target MPC), horizontal field of view camera_hfov_deg, aspect camera_aspect
 (width / height). Only ground cells inside the image and within camera_max_range are seen.
 
+Gazebo (gz_whales.py, parameter gazebo, default on): the whales are also shown in Gazebo as grey
+ellipsoids (the sea world, PX4_GZ_WORLD=sea, gives them a water surface). The whales then live in
+the Gazebo world frame, and with the vehicle's true pose from Gazebo the masks are projected the
+way the real system's would be: the true camera sees the true whales, and the mask is placed with
+the EKF's pose, so GPS / height-estimate error shows up as the whale being offset (and drifting)
+in the 'map' frame, as it will with the real camera. Without Gazebo (or before its pose arrives)
+the EKF pose is taken as the truth, as before. Truth outputs (markers, /whale_sim/truth) are
+shifted into the 'map' frame the same way, so they overlay the masks and the tests compare like
+with like. Attitude-estimate error is ignored.
+
 Topics (frame 'map', ENU):
   /whale/ground_mask  nav_msgs/OccupancyGrid  -1 unseen, 0 seen (water), 100 whale. Covers the
                                               camera footprint's bounding box.
@@ -28,6 +38,7 @@ Topics (frame 'map', ENU):
 """
 
 import array
+import collections
 import math
 
 import numpy as np
@@ -40,6 +51,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from px4_msgs.msg import VehicleAttitude, VehicleLocalPosition
 
 from px4_mpc.mpc_quadrotor import quaternion_to_rotation
+from px4_mpc.gz_whales import GzWhales
 
 
 class Whale:
@@ -150,6 +162,7 @@ class WhaleSim(Node):
             'wander_delay': 20.0,
             'camera_hfov_deg': 80.0, 'camera_aspect': 16.0 / 9.0, 'line_angle_deg': 70.0,
             'camera_max_range': 60.0, 'resolution': 0.15, 'rate': 10.0,
+            'gazebo': True, 'gazebo_rate': 20.0, 'gz_world': '', 'gz_model': 'auto',
         }
         for k, v in params.items():
             self.declare_parameter(k, v)
@@ -176,6 +189,8 @@ class WhaleSim(Node):
                          history=QoSHistoryPolicy.RMW_QOS_POLICY_HISTORY_KEEP_LAST, depth=1)
         self.position = None
         self.attitude = None
+        self.history = collections.deque(maxlen=100)  # (PX4 time [s], EKF position) for matching
+        self.offset = None  # smoothed (horizontal offset, height ratio)
         self.create_subscription(VehicleAttitude, '/fmu/out/vehicle_attitude', self.att_cb, qos)
         self.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position',
                                  self.pos_cb, qos)
@@ -184,6 +199,14 @@ class WhaleSim(Node):
         self.truth_pub = self.create_publisher(PoseArray, '/whale_sim/truth', 10)
         self.last_t = None
         self.create_timer(1.0 / P['rate'], self.step)
+        self.gz = None
+        if P['gazebo']:
+            self.gz = GzWhales(P['gz_world'], P['gz_model'], self.get_logger())
+            if self.gz.available:
+                self.create_timer(1.0 / P['gazebo_rate'], self.gz_step)
+            else:
+                self.get_logger().warn('whale_sim: no gz Python bindings; whales not shown in Gazebo')
+                self.gz = None
         self.get_logger().info(f"whale_sim: {len(self.whales)} whale(s), scenario {P['scenario']}, "
                                f"camera {P['camera_hfov_deg']:g} deg")
 
@@ -194,14 +217,56 @@ class WhaleSim(Node):
 
     def pos_cb(self, msg):
         self.position = np.array([msg.y, msg.x, -msg.z])
+        self.history.append((msg.timestamp * 1e-6, self.position))
+
+    def gz_step(self):
+        """Mirror the whales into Gazebo, extrapolated from the last step for smooth motion."""
+        t = self.get_clock().now().nanoseconds * 1e-9
+        moving = self.last_t is not None and not self.held()
+        ahead = min(max(t - self.last_t, 0.0), 0.2) if moving else 0.0
+        self.gz.update([(w.p[0] + w.speed * ahead * math.cos(w.heading),
+                         w.p[1] + w.speed * ahead * math.sin(w.heading),
+                         w.heading, w.length, w.width) for w in self.whales])
+
+    def held(self):
+        return (self.cfg['scenario'] in ('pass', 'wander') and (
+            self.position is None or self.position[2] < self.cfg['pass_start_altitude']))
+
+    def estimate_error(self):
+        """(offset, height ratio): EKF minus true horizontal position, and true / estimated height
+        above the water. (0, 1) without Gazebo's true pose."""
+        true = self.gz.vehicle_pose() if self.gz is not None else None
+        if true is None or self.position is None or self.position[2] < 0.3 or true[2] < 0.3:
+            return (np.zeros(2), 1.0) if self.offset is None else self.offset
+        # EKF position at the truth's timestamp (PX4 runs on Gazebo's clock); the latest one if
+        # the clocks don't overlap. A 40 ms mismatch at 5 m/s would read as a 0.2 m error.
+        ts = np.array([h[0] for h in self.history])
+        est = self.history[-1][1]
+        matched = len(ts) > 1 and ts[0] <= true[4] <= ts[-1]
+        if matched:
+            ps = np.array([h[1] for h in self.history])
+            est = np.array([np.interp(true[4], ts, ps[:, k]) for k in range(3)])
+        if est[2] < 0.3:
+            return (np.zeros(2), 1.0) if self.offset is None else self.offset
+        offset, ratio = est[:2] - np.array(true[:2]), true[2] / est[2]
+        # The estimate error changes over tens of seconds: smooth out timing jitter (tau 1 s)
+        if self.offset is not None:
+            a = 0.1
+            offset = self.offset[0] + a * (offset - self.offset[0])
+            ratio = self.offset[1] + a * (ratio - self.offset[1])
+        self.offset = (offset, ratio)
+        self.get_logger().info(
+            f'EKF vs Gazebo truth: horizontal offset ({offset[0]:+.2f}, {offset[1]:+.2f}) m, '
+            f'height ratio {ratio:.3f}' + ('' if matched else ' (timestamps not matched)'),
+            throttle_duration_sec=10.0)
+        return self.offset
 
     def step(self):
         now = self.get_clock().now()
         t = now.nanoseconds * 1e-9
         if t <= 0.0:
             return  # no sim clock yet
-        held = (self.cfg['scenario'] in ('pass', 'wander') and (
-            self.position is None or self.position[2] < self.cfg['pass_start_altitude']))
+        held = self.held()
         if self.last_t is not None and not held:
             dt = min(max(t - self.last_t, 0.0), 0.5)
             self.moving_time += dt
@@ -213,15 +278,16 @@ class WhaleSim(Node):
                 w.step(dt, cfg)
         self.last_t = t
         stamp = now.to_msg()
-        self.publish_truth(stamp)
+        offset, ratio = self.estimate_error()
+        self.publish_truth(stamp, offset)
         if self.position is None or self.attitude is None or self.position[2] < 0.3:
             return
         p, q = self.position, self.attitude
         foot = self.camera.footprint(p, q)
-        self.publish_mask(stamp, p, q, foot)
-        self.publish_markers(stamp, foot)
+        self.publish_mask(stamp, p, q, foot, offset, ratio)
+        self.publish_markers(stamp, foot, offset)
 
-    def publish_mask(self, stamp, p, q, foot):
+    def publish_mask(self, stamp, p, q, foot, offset, ratio):
         res = float(self.cfg['resolution'])
         lo = np.floor(foot.min(axis=0) / res) * res
         hi = np.ceil(foot.max(axis=0) / res) * res
@@ -234,8 +300,12 @@ class WhaleSim(Node):
         seen = self.camera.sees(p, q, X, Y)
         grid = np.full((ny, nx), -1, dtype=np.int8)
         grid[seen] = 0
+        # The image is placed with the EKF pose p; the ground point the true camera saw along the
+        # same ray is true position + (cell - p) * true height / estimated height.
+        Xt = p[0] - offset[0] + (X - p[0]) * ratio
+        Yt = p[1] - offset[1] + (Y - p[1]) * ratio
         for w in self.whales:
-            grid[seen & w.contains(X, Y)] = 100
+            grid[seen & w.contains(Xt, Yt)] = 100
         msg = OccupancyGrid()
         msg.header.frame_id = 'map'
         msg.header.stamp = stamp
@@ -247,19 +317,19 @@ class WhaleSim(Node):
         msg.data = array.array('b', grid.tobytes())  # fast path (a list is slow)
         self.mask_pub.publish(msg)
 
-    def publish_truth(self, stamp):
+    def publish_truth(self, stamp, offset):
         msg = PoseArray()
         msg.header.frame_id = 'map'
         msg.header.stamp = stamp
         for w in self.whales:
             pose = Pose()
-            pose.position = _point(w.p[0], w.p[1])
+            pose.position = _point(w.p[0] + offset[0], w.p[1] + offset[1])
             pose.orientation.z = math.sin(w.heading / 2)
             pose.orientation.w = math.cos(w.heading / 2)
             msg.poses.append(pose)
         self.truth_pub.publish(msg)
 
-    def publish_markers(self, stamp, foot):
+    def publish_markers(self, stamp, foot, offset):
         markers = []
         for i, w in enumerate(self.whales):
             m = Marker()
@@ -271,7 +341,7 @@ class WhaleSim(Node):
             m.scale.x = 0.04
             m.color.r, m.color.g, m.color.b, m.color.a = 0.4, 0.4, 0.5, 0.5
             m.pose.orientation.w = 1.0
-            m.points = [_point(x, y, 0.01) for x, y in w.outline()]
+            m.points = [_point(x, y, 0.01) for x, y in w.outline() + offset]
             markers.append(m)
         m = Marker()
         m.header.frame_id = 'map'

@@ -15,6 +15,7 @@
 #   --tol M     pass tolerance in metres (default 0.3)
 #   --no-build  skip `make px4_sitl` (by default it runs and is a no-op if nothing changed)
 #   --model M   x500 (default) or tricopter_base; see sim_models.sh
+#   --world W   Gazebo world (PX4_GZ_WORLD): default (default) or sea
 #   --circle    fly the circle trajectory test instead of the setpoint steps
 #   --joystick  MPC in joystick mode; stick steps sent as MAVLink MANUAL_CONTROL (see
 #               mpc_tracking_test.py); e.g. --test-arg --set --test-arg max_rate=1.0
@@ -35,6 +36,7 @@ while [ $# -gt 0 ]; do
         --no-build) BUILD=0; shift ;;
         --mpc-arg) MPC_ARGS+=("$2"); shift 2 ;;
         --model) MODEL_ARG="$2"; shift 2 ;;
+        --world) WORLD="$2"; shift 2 ;;
         --circle) TEST_ARGS+=(--trajectory circle); shift ;;
         --joystick) TEST_ARGS+=(--trajectory joystick); MPC_ARGS+=(trajectory:=joystick); shift ;;
         --test-arg) TEST_ARGS+=("$2"); shift 2 ;;
@@ -103,6 +105,7 @@ PIDS+=($!); disown
 (
     cd "$PX4_BUILD/rootfs" || exit 1
     export PX4_SIM_MODEL="$MODEL" GZ_IP=127.0.0.1 HEADLESS=1
+    [ -n "${WORLD:-}" ] && export PX4_GZ_WORLD="$WORLD"
     export PX4_PARAM_UXRCE_DDS_SYNCT=0   # sim time: see launch_sim.sh
     sim_model_env "$MODEL"   # per-model parameter overrides (hover thrust...)
     [ "$SPEED" != 1 ] && export PX4_SIM_SPEED_FACTOR="$SPEED"

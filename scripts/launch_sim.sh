@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Launch PX4 SITL with a Gazebo (gz) model (default x500), plus QGroundControl on Windows.
 # Lives in px4-mpc/scripts/ (backed up in git); ~/px4_ws/launch_sim.sh is a symlink to it.
-# Usage: ~/px4_ws/launch_sim.sh [--headless] [--speed N] [--model M] [model]
+# Usage: ~/px4_ws/launch_sim.sh [--headless] [--speed N] [--model M] [--world W] [model]
 #   model: x500 (default) or tricopter_base (gz_ prefix optional); see sim_models.sh
 #   --headless  run Gazebo without its GUI window (e.g. when RViz shows the vehicle);
 #               less load on the GPU and on WSLg's display connection.
 #   --speed N   run the simulation N times faster than real time (PX4_SIM_SPEED_FACTOR).
 #               Fine for the MPC up to ~4 (everything runs on sim time); see CLAUDE.md.
+#   --world W   Gazebo world (PX4_GZ_WORLD): default, or sea (water surface for the whale sim)
 # From Windows/Claude: wt.exe -w new --title "PX4 SITL x500" wsl.exe -d Ubuntu-22.04 -- /home/lachie/px4_ws/launch_sim.sh
 # Stop with `shutdown` at the pxh> prompt (or Ctrl+C): Gazebo and this window close too.
 # Note: don't edit this file while a sim launched from it is running (bash reads scripts as it goes).
@@ -16,6 +17,7 @@ while [ $# -gt 0 ]; do
         --headless) export HEADLESS=1; shift ;;   # read by PX4's px4-rc.gzsim: skips `gz sim -g`
         --speed) [ "$2" != 1 ] && export PX4_SIM_SPEED_FACTOR="$2"; shift 2 ;;
         --model) MODEL_ARG="$2"; shift 2 ;;
+        --world) export PX4_GZ_WORLD="$2"; shift 2 ;;
         *) break ;;
     esac
 done

@@ -623,6 +623,47 @@ Checked from the flight logs (`vehicle_gps_position` at 10 Hz; `sensor_gps` is o
 - The delay shift is exact. Truth vs GPS already had about a -35 ms offset, so the net is about 80 ms.
 - The base test and the whale wander test still PASS.
 
-The whale masks are still projected with the EKF pose, so GPS error does not reach the tracker. A
-real camera's masks would show the drift as slow apparent whale motion (about 0.1 m/s). Making the
-sim match would mean projecting from the truth pose: see the whale_sim notes.
+whale_sim now projects the masks from Gazebo's true pose (see "Whales in Gazebo"), so GPS error
+reaches the tracker as it will with a real camera.
+
+## Whales in Gazebo (added 2026-12-11)
+- **World:** `--world sea` on `launch_sim.sh`, `launch_mpc_demo.sh` and `test_mpc_headless.sh`
+  sets `PX4_GZ_WORLD`. `--whales` on the demo implies it.
+  - The sea world lives in the gz models submodule (PX4-gazebo-models `sim-fixes-ign`):
+    `worlds/sea.sdf` is default.sdf with the grey ground visual swapped for `models/sea_surface`.
+  - `sea_surface` is a 1 km OBJ quad whose UVs tile a generated, seamless `water.png` every 20 m.
+  - The ground plane's collision is kept, so take-off and landing work as before.
+- **`gz_whales.py`** (used by whale_sim; launch argument `whale_gazebo`, default true):
+  - **Spawning:** spawns `whale_<i>` through `/world/<w>/create`. Each is a static ellipsoid with no
+    collision, sunk so its waterline ellipse is the mask ellipse.
+  - **Moving:** moves the whales with one `/world/<w>/set_pose_vector` call at `gazebo_rate`
+    (20 Hz sim time), extrapolated from the 10 Hz whale step.
+  - **True pose:** reads the vehicle's true pose from `/world/<w>/dynamic_pose/info`, throttled to
+    25 msgs/s. The model is found by the regex `(x500|tricopter)..._N`, or set with `gz_model`.
+  - The world is auto-detected, with retries until Gazebo is up.
+  - Cost, measured: about 5% CPU for the pose updates and 3% for the subscription. The masks
+    themselves take about 55% at 2x.
+- **Protobuf:** the gz Python messages need `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python`, set
+  before any protobuf import (the same issue as gz_clock_bridge).
+- **Masks from the true pose:** the true camera sees the true whales, and the image is placed with
+  the EKF pose. For a cell g in the map frame, the true ground point is
+  `p_true + (g - p_est) * h_true / h_est`.
+  - p_est is interpolated at the truth's sim timestamp, because PX4 runs on Gazebo's clock. A 40 ms
+    mismatch at 5 m/s would read as 0.2 m.
+  - The offset is then smoothed with tau 1 s.
+  - `/whale_sim/truth` and the truth markers are shifted into the map frame the same way, so the
+    test metrics compare like with like.
+  - whale_sim logs "EKF vs Gazebo truth" every 10 s. A wander run showed -1.1 m east after about
+    80 s, which matches PX4's own groundtruth topic in the ulog.
+- **gz_clock_bridge:** `gz_topic` now defaults to '' = the first `/world/*/clock`, so it works
+  with any world.
+- **Offscreen render check** (no window): run a private `gz sim -s --headless-rendering` with
+  `GZ_PARTITION` set and a server config that loads the Sensors system (ogre2). Spawn a camera
+  model and save one frame from its gz Image topic. Gazebo segfaults on kill afterwards; that is
+  harmless.
+- **Results:**
+  - sea pass: spot error 0.28 / 0.44 m.
+  - sea wander, seed 1: spot error 0.50 / 0.84 m, PASS.
+  - base test on the default world: PASS.
+- **Self-kill trap:** never name `mpc_quadrotor_launch.py` in your own command lines (it matches
+  `[m]pc_quadrotor`).

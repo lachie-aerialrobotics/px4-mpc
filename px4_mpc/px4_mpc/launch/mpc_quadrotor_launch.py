@@ -65,7 +65,8 @@ def generate_launch_description():
                            is then /px4_mpc/mpc_ground_target).
       whales (default false): also start whale_sim (simulated whale masks on
                            /whale/ground_mask, for mpc_ground_target's whale follow), with
-                           whale_scenario (random | pass), whale_count, whale_seed.
+                           whale_scenario (random | pass | wander), whale_count, whale_seed;
+                           whale_gazebo (default true) also shows them in Gazebo (gz_whales.py).
       reconfigure (default = rviz): open rqt_reconfigure, with sliders for every MPC tunable
                            (select /px4_mpc/mpc_quadrotor). Slider ranges come from PX4's
                            parameters, read by the MPC node at startup.
@@ -98,6 +99,7 @@ def generate_launch_description():
         DeclareLaunchArgument('whale_scenario', default_value='random'),
         DeclareLaunchArgument('whale_count', default_value='3'),
         DeclareLaunchArgument('whale_seed', default_value='1'),
+        DeclareLaunchArgument('whale_gazebo', default_value='true'),
         Node(
             package='px4_mpc',
             executable='whale_sim',
@@ -107,7 +109,8 @@ def generate_launch_description():
             parameters=[sim_time, {
                 'scenario': LaunchConfiguration('whale_scenario'),
                 'num_whales': ParameterValue(LaunchConfiguration('whale_count'), value_type=int),
-                'seed': ParameterValue(LaunchConfiguration('whale_seed'), value_type=int)}],
+                'seed': ParameterValue(LaunchConfiguration('whale_seed'), value_type=int),
+                'gazebo': ParameterValue(LaunchConfiguration('whale_gazebo'), value_type=bool)}],
             condition=IfCondition(LaunchConfiguration('whales')),
         ),
         Node(
