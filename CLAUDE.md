@@ -629,7 +629,8 @@ reaches the tracker as it will with a real camera.
 ## Whales in Gazebo (added 2026-12-11)
 - **World:** `--world sea` on `launch_sim.sh`, `launch_mpc_demo.sh` and `test_mpc_headless.sh`
   sets `PX4_GZ_WORLD`. `--whales` on the demo implies it.
-  - The sea world lives in the gz models submodule (PX4-gazebo-models `sim-fixes-ign`):
+  - The sea world lives in the gz models submodule on branch `remora` of PX4-gazebo-models
+    (branched from `sim-fixes-ign` on 2026-12-11 for the whale work):
     `worlds/sea.sdf` is default.sdf with the grey ground visual swapped for `models/sea_surface`.
   - `sea_surface` is a 1 km OBJ quad whose UVs tile a generated, seamless `water.png` every 20 m.
   - The ground plane's collision is kept, so take-off and landing work as before.
