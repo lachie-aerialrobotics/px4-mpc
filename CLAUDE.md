@@ -747,6 +747,19 @@ The user's real Herelink flies the sim, as on the real drone:
   the pitch joint reaches 135 deg down from the body, so stabilization holds straight down
   through nose-up tilt, like the real A8.
 
+## Status board (added 2026-12-12): `px4_mpc/sim_status.py`, `scripts/run_status.sh`
+- First tab of the demo window (focused; `--no-status` to skip): sim time / RTF, CPU, Gazebo
+  camera fps, remora's video to the Herelink (herelink_rc counts RTP frames: /herelink/video_stats
+  [fps, kbit/s, sent]), HUD rate, PX4 mode/battery/alt/GPS, Herelink sticks and release, payload
+  channels, gimbal, whales, darts, PX4 status texts.
+- Darts: whale_sim publishes /darts/events (std_msgs/String JSON: fired / hit (whale, region) /
+  water (nearest whale, miss) / taut (stopped short by the tether) / stowed, with aim_err from the
+  straight-line 67 deg aim point). Outcomes appended to ~/px4_ws/dart_log.csv.
+- Tether origin: params tether_x/y/z (body FLU, default 0, 0.30, 0), live-settable, so the line
+  enters the video from the left.
+- run_remora.sh restarts remora (up to 5x) if camera_node isn't connected to the SIYI RTSP 20 s
+  after starting (it never retries; a 0 fps "to Herelink" on the board is this).
+
 ## Sea visuals (added 2026-12-11)
 - **Whales:** 6 by default, total length uniform in 10-17 m (`length_min`/`length_max`). Rigged
   blue_whale mesh via `whale_mesh.py`, no shadows. Gazebo can't deform a static mesh, so poses

@@ -8,6 +8,7 @@ PX4_BIN="${PX4_DIR:-$HOME/px4_ws/PX4-remora-wt}/build/px4_sitl_default/bin"
 pkill -INT -f "[r]os2 launch px4_mpc" 2>/dev/null
 pkill -INT -f "[r]os2 launch remora_targeting" 2>/dev/null
 pkill -f "[M]icroXRCEAgent udp4" 2>/dev/null
+pkill -INT -f "[p]x4_mpc/sim_status" 2>/dev/null
 # Herelink bridge (Windows, started by launch_mpc_demo.sh --herelink).
 PIDF="$HOME/px4_ws/.herelink_bridge.pid"
 if [ -s "$PIDF" ]; then

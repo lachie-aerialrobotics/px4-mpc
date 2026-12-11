@@ -42,6 +42,8 @@
 #   --qgc  also open QGroundControl on Windows (not by default).
 #   --no-rviz  don't open RViz or rqt_reconfigure (use with --gui: one 3D window keeps WSLg responsive).
 #   --no-rqt   don't open rqt_reconfigure.
+#   --no-status  no status board (otherwise the window's first tab: sim time, frame rates,
+#              vehicle, controller, whales, dart hits and misses; log ~/px4_ws/dart_log.csv).
 #   --speed N  run the simulation N times faster than real time (4 keeps the MPC at its 50 Hz).
 # Without --fly: arm + switch to Offboard yourself (QGC, or `commander mode offboard` then
 # `commander arm` at pxh>). The MPC only sends commands while PX4 is in Offboard mode.
@@ -64,6 +66,7 @@ while [ $# -gt 0 ]; do
         --qgc) QGC=1; shift ;;
         --no-rviz) MPC_ARGS+=(rviz:=false); shift ;;
         --no-rqt) MPC_ARGS+=(reconfigure:=false); shift ;;
+        --no-status) STATUS=0; shift ;;
         --speed) SPEED="$2"; shift 2 ;;
         --model) MODEL="$2"; shift 2 ;;
         *) echo "unknown option: $1"; exit 2 ;;
@@ -127,10 +130,18 @@ cd /mnt/c || exit 1
 REMORA_TAB=()
 REMORA_ARGS=(); [ $HERELINK = 1 ] && REMORA_ARGS=(--herelink)
 [ $REAL = 1 ] && REMORA_TAB=(\; new-tab --title "remora" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_remora.sh" "${REMORA_ARGS[@]}")
-wt.exe -w new --title "Sim" wsl.exe -d "$DISTRO" -- "$SCRIPTS/launch_sim.sh" "${SIM_ARGS[@]}" \
+# The status board is the first tab, and the one shown (focus-tab at the end).
+FIRST=(--title "Sim" wsl.exe -d "$DISTRO" -- "$SCRIPTS/launch_sim.sh" "${SIM_ARGS[@]}")
+FOCUS=()
+if [ "${STATUS:-1}" = 1 ]; then
+    FIRST=(--title "Status" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_status.sh" "${WORLD:-default}"
+           \; new-tab "${FIRST[@]}")
+    FOCUS=(\; focus-tab -t 0)
+fi
+wt.exe -w new "${FIRST[@]}" \
     \; new-tab --title "XRCE Agent" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_xrce_agent.sh" \
     \; new-tab --title "$NODES_TAB" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_mpc.sh" "${MPC_ARGS[@]}" \
-    "${REMORA_TAB[@]}"
+    "${REMORA_TAB[@]}" "${FOCUS[@]}"
 
 if [ $FLY = 1 ]; then
     # Detached, so it keeps going after this launcher (or the terminal that ran it) exits.

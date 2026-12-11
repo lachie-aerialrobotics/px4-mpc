@@ -434,6 +434,8 @@ class WhaleSim(Node):
             'dart_offset_y': 0.1, 'dart_bounce': 4.0, 'dart_drag': 0.0,
             'dart_safety_channel': 14, 'dart_trigger_channel': 16, 'dart_threshold': 1900,
             'dart_spool_channel': 15,  # held: the tether reels in (remora's spool switch)
+            # tether origin in the body frame (x fwd, y left, z up) [m]; settable live
+            'tether_x': 0.0, 'tether_y': 0.30, 'tether_z': 0.0,
             'whale_shape': 'auto', 'whale_model': DEFAULT_MODEL, 'whale_length': 9.0,
             'bend_levels': 17, 'swim_phases': 20, 'turn_levels': 5, 'swim_amplitude': 0.5,
             'swim_bend': -0.3,
@@ -536,8 +538,12 @@ class WhaleSim(Node):
             self.darts = Darts(np.random.default_rng(int(P['seed']) + 11), int(P['dart_count']),
                                P['dart_speed'], P['dart_angle_deg'], (0.0, P['dart_offset_y'], 0.0),
                                P['dart_bounce'], P['dart_drag'], self.get_logger())
+            self.darts.tether_offset = np.array([P['tether_x'], P['tether_y'], P['tether_z']], float)
             self.create_subscription(RCIn, '/mavros/rc/in', self.rc_cb, qos_profile_sensor_data)
             self.add_on_set_parameters_callback(self.dart_params)
+            from std_msgs.msg import String
+            self._String = String
+            self.dart_pub = self.create_publisher(String, '/darts/events', 50)
         self.create_timer(1.0 / P['rate'], self.step)
         self.gz = None
         if P['gazebo']:
@@ -578,6 +584,8 @@ class WhaleSim(Node):
                 self.get_logger().info(f'dart launch angle now {float(prm.value):.1f} deg')
             elif prm.name == 'dart_speed':
                 self.darts.speed = float(prm.value)
+            elif prm.name in ('tether_x', 'tether_y', 'tether_z'):
+                self.darts.tether_offset['xyz'.index(prm.name[-1])] = float(prm.value)
         return SetParametersResult(successful=True)
 
     def rc_cb(self, msg):
@@ -628,9 +636,47 @@ class WhaleSim(Node):
             self.darts.fire(t, *state)
         if dt > 0.0:
             state = self.gz.vehicle_state()
-            muzzle = self.darts.muzzle(state[0], state[1]) if state is not None else None
-            self.darts.step(dt, self.whale_tris, muzzle, self.spool)
+            anchor = self.darts.anchor(state[0], state[1]) if state is not None else None
+            self.darts.step(dt, self.whale_tris, anchor, self.spool)
         self.gz.update_darts(self.darts.models(), self.darts.poses())
+        self.publish_dart_events(t)
+
+    def whale_relation(self, p):
+        """(index, distance [m] from p to the whale's centreline, minus its half width, 0..1
+        position along it: 0 tail, 1 head, depth [m]) of the nearest whale."""
+        best = None
+        for i, w in enumerate(self.whales):
+            L = (self.mesh.length * w.scale) if self.mesh is not None else w.length
+            u = np.array([math.cos(w.heading), math.sin(w.heading)])
+            rel = np.array([p[0] - w.p[0], p[1] - w.p[1]])
+            s = float(np.clip(rel @ u / L + 0.5, 0.0, 1.0))
+            closest = w.p + (s - 0.5) * L * u
+            dist = max(0.0, float(np.hypot(*(np.array(p[:2]) - closest))) - 0.1 * L)
+            depth = max(0.0, -float(getattr(w, 'z', 0.0)))
+            if best is None or dist < best[1]:
+                best = (i, dist, s, depth)
+        return best
+
+    def publish_dart_events(self, t):
+        import json
+        while self.darts.events:
+            e = self.darts.events.pop(0)
+            e['t'] = round(t, 2)
+            if e['type'] in ('hit', 'water'):
+                rel = self.whale_relation(e['p'])
+                if rel is not None:
+                    i, dist, s, depth = rel
+                    if e['type'] == 'hit':
+                        i = e['whale']
+                        rel2 = self.whale_relation(e['p'])
+                        s = rel2[2] if rel2 and rel2[0] == i else s
+                        e['region'] = 'head' if s > 0.67 else 'tail' if s < 0.33 else 'body'
+                    else:
+                        e['nearest_whale'], e['miss'] = i, round(dist, 2)
+                    e['whale_depth'] = round(depth, 2)
+            m = self._String()
+            m.data = json.dumps(e)
+            self.dart_pub.publish(m)
 
     def pos_cb(self, msg):
         self.position = np.array([msg.y, msg.x, -msg.z])

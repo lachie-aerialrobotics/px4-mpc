@@ -41,7 +41,7 @@ import time
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from std_msgs.msg import UInt16MultiArray
+from std_msgs.msg import Float32MultiArray, UInt16MultiArray
 
 os.environ['MAVLINK20'] = '1'  # MAVLink 2: RC_CHANNELS_OVERRIDE with 18 channels (MAVLink 1: 8)
 from pymavlink import mavutil  # noqa: E402
@@ -92,6 +92,8 @@ class HerelinkRc(Node):
         self.px4_ready = threading.Event()
         self.pub1 = self.create_publisher(UInt16MultiArray, '/herelink/sbus1', 10)
         self.pub2 = self.create_publisher(UInt16MultiArray, '/herelink/sbus2', 10)
+        # [frames/s, kbit/s, sent (1) or held (0)] of remora's video, once a second (sim_status)
+        self.video_pub = self.create_publisher(Float32MultiArray, '/herelink/video_stats', 10)
         self.mav = mavutil.mavlink_connection(f'udpout:{host}:{mport}', source_system=255,
                                               source_component=190)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -188,11 +190,24 @@ class HerelinkRc(Node):
                                       text=True).stdout.split()[2]
             except (OSError, IndexError):
                 pass
+        frames = nbytes = 0
+        t0 = time.monotonic()
         while self.running:
+            now = time.monotonic()
+            if now - t0 >= 1.0:
+                m = Float32MultiArray()
+                m.data = [frames / (now - t0), nbytes * 8e-3 / (now - t0),
+                          1.0 if self.gcs_ready.is_set() else 0.0]
+                self.video_pub.publish(m)
+                frames = nbytes = 0
+                t0 = now
             try:
                 b = rx.recv(65536)
             except socket.timeout:
                 continue
+            nbytes += len(b)
+            if len(b) > 1 and b[1] & 0x80:  # RTP marker: the last packet of a frame
+                frames += 1
             if not self.gcs_ready.is_set():
                 continue
             for dst in (self.herelink_ip, host):

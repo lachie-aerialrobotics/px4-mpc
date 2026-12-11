@@ -28,6 +28,7 @@ G = np.array([0.0, 0.0, -9.81])
 DART_RADIUS = 0.020   # 40 mm wide (twice the real 20 mm, to be seen on the video)
 DART_LENGTH = 0.300   # 300 mm long (twice the real 150 mm)
 MUZZLE = 0.25         # launcher tube length [m]
+LAUNCHER_DEG = 67.0   # remora's launcher_tf pitch: the reticle's straight line
 TETHER_MAX = 12.0     # [m]
 TETHER_SEG = 0.25     # link length [m]
 TETHER_REEL = 1.0     # spool speed [m/s]
@@ -204,6 +205,16 @@ class Darts:
         self.shown = set()
         self.tether = Tether()
         self.tethered = None  # the dart on the tether
+        # events for the status display / log, drained by the caller: dicts with 'type' (fired,
+        # hit, water, taut, stowed), 'dart', 'p' (world position) and, for hit, 'whale'
+        self.events = []
+
+    def _event(self, kind, d, p, **extra):
+        e = dict(type=kind, dart=d.name, p=[float(v) for v in p], **extra)
+        aim = getattr(d, 'aim', None)
+        if kind in ('hit', 'water') and aim is not None:
+            e['aim_err'] = float(math.hypot(p[0] - aim[0], p[1] - aim[1]))
+        self.events.append(e)
 
     def models(self):
         """[(name, sdf)] of every model to pre-spawn (parked): darts and tether links."""
@@ -214,6 +225,13 @@ class Darts:
 
     def muzzle(self, p, R):
         return p + R @ self.offset + MUZZLE * (R @ self.dir_body)
+
+    # where the tether leaves the drone (body FLU): left of the launcher's breech, so on the video
+    # it comes in from off-screen left rather than from the visible muzzle
+    tether_offset = np.array([0.0, 0.30, 0.0])
+
+    def anchor(self, p, R):
+        return p + R @ self.tether_offset
 
     def fire(self, t, p, R, v_vehicle):
         """p: vehicle position, R: body (FLU) -> world (ENU) rotation, v_vehicle: its velocity."""
@@ -227,6 +245,15 @@ class Darts:
         self._align(d)
         self.tethered = d
         self.tether.attach(d.p, d.p.copy())
+        # where remora's reticle pointed: the launcher's axis (launcher_tf, 67 deg) straight down to
+        # the sea, as projectile_node draws it
+        a = math.radians(LAUNCHER_DEG)
+        ax = R @ np.array([math.cos(a), 0.0, -math.sin(a)])
+        aim = None
+        if ax[2] < -1e-3 and d.p[2] > 0:
+            aim = [float(v) for v in d.p + ax * (d.p[2] / -ax[2])]
+        d.aim = aim
+        self._event('fired', d, d.p, v=[float(x) for x in d.v], aim=aim)
         if self.log:
             self.log.info(f'dart fired ({d.name}) from ({d.p[0]:.1f}, {d.p[1]:.1f}, {d.p[2]:.1f})')
         return d
@@ -288,6 +315,7 @@ class Darts:
                 if on_tether and np.linalg.norm(d.p - muzzle) > TETHER_MAX:
                     d.state = 'hang'  # taut: caught on the tether, which takes it from here
                     self.tether.snap = True
+                    self._event('taut', d, d.p)
                     if self.log:
                         self.log.info(f'dart {d.name}: tether taut at {TETHER_MAX:g} m')
                     break
@@ -308,9 +336,11 @@ class Darts:
                 if d.p[2] <= 0.0:
                     s = p0[2] / max(p0[2] - d.p[2], 1e-9)
                     where = p0 + min(max(s, 0.0), 1.0) * (d.p - p0)
-                    if self.log and d.state == 'flight':
-                        self.log.info(f'dart {d.name} hit the water at ({where[0]:.1f}, '
-                                      f'{where[1]:.1f})')
+                    if d.state == 'flight':
+                        self._event('water', d, where)
+                        if self.log:
+                            self.log.info(f'dart {d.name} hit the water at ({where[0]:.1f}, '
+                                          f'{where[1]:.1f})')
                     self._float(d, where)
                     if on_tether:
                         d.state = 'hang'
@@ -318,6 +348,7 @@ class Darts:
         self._step_tether(dt, muzzle, spool)
 
     def _bounce(self, d, hit, whale):
+        self._event('hit', d, hit, whale=int(whale), v=[float(x) for x in d.v])
         if self.log:
             self.log.info(f'dart {d.name} hit whale {whale} at ({hit[0]:.1f}, {hit[1]:.1f}, '
                           f'{hit[2]:.2f})')
@@ -345,6 +376,7 @@ class Darts:
             tt.step(dt, muzzle)
             d.p = tt.x[0].copy()
             if tt.length < 0.3 and np.linalg.norm(d.p - muzzle) < 0.6:
+                self._event('stowed', d, d.p)
                 if self.log:
                     self.log.info(f'dart {d.name} reeled in and stowed')
                 d.state = 'parked'
