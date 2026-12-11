@@ -17,7 +17,9 @@ Whales (whale_shape):
      Each whale cycles (Surfacing, seeded): cruising at the surface for surface_time_min..max s,
      with a breath every ~breath_interval s (head and blowhole lift clear); then, if dives, it
      rounds into a dive (back arches, nose down, sinks: nothing visible) for
-     dive_time_min..max s, and rises back nose first.
+     dive_time_min..max s, and rises back nose first. While swimming it plays the model's own
+     swim cycle (Swimming: fluke strokes paced by speed and size, the spine curved into turns
+     with a slight bank; swim_phases x turn_levels baked poses), so the masks flex with the tail.
   'ellipse': flat ellipses 2 m x 5 m times the scale (the original stand-in; no dives).
 Whales move along their direction of travel. Speed and turn rate wander randomly (Ornstein-
 Uhlenbeck processes: speed around speed_mean, clipped to speed_min..speed_max <= 5 m/s), and
@@ -170,6 +172,57 @@ class Surfacing:
         return self.deep + (self.cruise - self.deep) * _ease(s), -0.25 * (1.0 - s), 0.0
 
 
+class Swimming:
+    """Which baked pose a mesh whale shows (whale_mesh.py) and its roll: the file's swim cycle
+    with the tail beat set by speed and size, the spine curved into turns (curvature = turn rate
+    / speed, smoothed) with a slight bank, and the dive bends while rounding into a dive.
+    Swimming and the dive bends meet at the cycle's calm frame (= dive bend 0): a whale starting
+    a dive finishes its stroke (faster) and straightens out first, and the dive bend then eases
+    in over EASE s."""
+    EASE = 1.0
+
+    def __init__(self, mesh, rng):
+        self.mesh = mesh
+        self.phase = rng.uniform()  # cycles
+        self.turn = 0.0
+        self.t = None
+        self.diving, self.t_dive = False, 0.0
+        self.pose, self.roll = mesh.swim(self.phase, 0.0), 0.0
+
+    def update(self, t, speed, turn_rate, bend, scale):
+        m = self.mesh
+        dt = 0.0 if self.t is None else min(max(t - self.t, 0.0), 0.5)
+        self.t = t
+        length = m.length * scale
+        # the animation's own pace at 2 m/s for a 13 m whale; faster when swimming faster,
+        # slower for bigger whales
+        rate = min(max(0.35 + 0.325 * speed, 0.45), 1.8) * math.sqrt(13.0 / length) / m.cycle
+        curve = min(max(turn_rate / max(speed, 0.5) * length / 0.6, -1.0), 1.0)
+        starting_dive = abs(bend) > 0.04 and not self.diving
+        if starting_dive:  # straighten out too: the dive bends have no turn
+            curve, tau = 0.0, 0.3
+        else:
+            tau = 1.5
+        self.turn += (curve - self.turn) * (1.0 - math.exp(-dt / tau))
+        calm = m.calm_phase / m.phases
+        if starting_dive:
+            step = 2.5 * rate * dt
+            straight = abs(self.turn) < 0.5 / max(m.turns - 1, 1)
+            if straight and (calm - self.phase) % 1.0 <= step:
+                self.phase, self.diving, self.t_dive = calm, True, t
+            else:
+                self.phase = (self.phase + step) % 1.0
+        elif abs(bend) <= 0.04 and self.diving:
+            self.phase, self.diving = calm, False
+        elif not self.diving:
+            self.phase = (self.phase + rate * dt) % 1.0
+        if self.diving:
+            self.pose, self.roll = m.level(bend * min((t - self.t_dive) / self.EASE, 1.0)), 0.0
+        else:
+            self.pose, self.roll = m.swim(self.phase, self.turn), -0.12 * self.turn
+        return self.pose, self.roll
+
+
 class Whale:
     BASE_WIDTH, BASE_LENGTH = 2.0, 5.0
 
@@ -185,6 +238,7 @@ class Whale:
         self.fixed = fixed  # constant speed and heading
         self.z, self.pitch, self.bend = 0.0, 0.0, 0.0  # mesh whales: origin depth, pitch, bend
         self.surfacing = None
+        self.swimming = None   # mesh whales: Swimming (pose index and roll)
         self.footprint = None  # mesh whales: (x0, y0, grid) of the exposed back
 
     def step(self, dt, cfg):
@@ -284,7 +338,8 @@ class WhaleSim(Node):
             'camera_max_range': 60.0, 'resolution': 0.15, 'rate': 10.0,
             'gazebo': True, 'gazebo_rate': 20.0, 'gz_world': '', 'gz_model': 'auto',
             'whale_shape': 'auto', 'whale_model': DEFAULT_MODEL, 'whale_length': 9.0,
-            'bend_levels': 17, 'cruise_depth': 0.65, 'dives': True, 'visible_depth': 1.5,
+            'bend_levels': 17, 'swim_phases': 20, 'turn_levels': 5, 'swim_amplitude': 0.5,
+            'cruise_depth': 0.65, 'dives': True, 'visible_depth': 1.5,
             'effects': True, 'wind_speed': 2.0, 'wind_dir_deg': 30.0, 'blow_puffs': 14,
             'puff_slots': 32,
             'surface_time_min': 40.0, 'surface_time_max': 120.0,
@@ -313,15 +368,18 @@ class WhaleSim(Node):
         self.mesh = None
         if P['whale_shape'] in ('auto', 'mesh'):
             try:
-                self.mesh = WhaleMesh(P['whale_model'], P['whale_length'], P['bend_levels'])
+                self.mesh = WhaleMesh(P['whale_model'], P['whale_length'], P['bend_levels'],
+                                      P['swim_phases'], P['turn_levels'], P['swim_amplitude'])
             except Exception as e:  # missing file, bad format
                 if P['whale_shape'] == 'mesh':
                     raise
                 self.get_logger().warn(f"whale_sim: no whale mesh ({e}); using ellipses")
         if self.mesh is not None:
             dives = P['dives'] and P['scenario'] not in ('pass', 'wander')
+            swim_rng = np.random.default_rng(int(P['seed']) + 11)  # keeps the whales' own draws
             for w in self.whales:
                 w.surfacing = Surfacing(rng, P, w.scale, dives)
+                w.swimming = Swimming(self.mesh, swim_rng)
 
         qos = QoSProfile(reliability=QoSReliabilityPolicy.RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
                          durability=QoSDurabilityPolicy.RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
@@ -394,8 +452,11 @@ class WhaleSim(Node):
                         self.blows.spray(i, age, dt, x + d * math.cos(w.heading),
                                          y + d * math.sin(w.heading), 0.3, w.scale)
                 puffs = self.blows.step(dt)
-            self.gz.update_meshes([(x, y, w.z, w.heading, w.pitch, self.mesh.level(w.bend), w.scale)
-                                   for (x, y), w in zip(poses, self.whales)], foams, puffs,
+            shown = [w.swimming.update(t, 0.0 if not moving else w.speed, w.turn_rate, w.bend,
+                                       w.scale) for w in self.whales]
+            self.gz.update_meshes([(x, y, w.z, w.heading, w.pitch, k, w.scale, roll)
+                                   for (x, y), w, (k, roll) in zip(poses, self.whales, shown)],
+                                  foams, puffs,
                                   self.blows.size if self.cfg['effects'] else None)
         else:
             self.gz.update([(x, y, w.heading, w.length, w.width)
@@ -456,9 +517,11 @@ class WhaleSim(Node):
                     w.z, w.pitch, w.bend = w.surfacing.update(t)
                 else:
                     w.z = -self.cfg['cruise_depth'] * w.scale
-                w.footprint = self.mesh.footprint(self.mesh.level(w.bend), w.p[0], w.p[1], w.z,
-                                                  w.heading, w.pitch, w.scale, res,
-                                                  float(self.cfg['visible_depth']))
+                pose, roll = w.swimming.update(t, 0.0 if held else w.speed, w.turn_rate, w.bend,
+                                               w.scale)
+                w.footprint = self.mesh.footprint(pose, w.p[0], w.p[1], w.z, w.heading, w.pitch,
+                                                  w.scale, res, float(self.cfg['visible_depth']),
+                                                  roll)
         self.last_t = t
         stamp = now.to_msg()
         offset, ratio = self.estimate_error()

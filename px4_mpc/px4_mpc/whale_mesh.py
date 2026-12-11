@@ -5,9 +5,15 @@ unmodified in PX4-gazebo-models models/blue_whale) with numpy alone, and poses i
 
   - frame: metres, Gazebo axes (x forward, y left, z up), origin at the centre of the rest-pose
     body's bounding box, body length `length` (the file carries a x286 root scale and y-up axes);
-  - bend b in [-1, 1]: each spine joint is rotated about its own x axis by b * BEND[joint] (rad).
-    b < 0 arches the back (tail down, as when rounding into a dive), b > 0 curls the tail up.
-    Poses are precomputed at `levels` evenly spaced bends; callers pick the nearest level.
+  - poses, precomputed (Gazebo shows one static mesh per pose; callers pick the nearest):
+    - dive bends, indices 0..levels-1 (level()): bend b in [-1, 1], each spine joint rotated
+      about its own x axis by b * BEND[joint] (rad), on top of the swim cycle's calmest frame.
+      b < 0 arches the back (tail down, as when rounding into a dive), b > 0 curls the tail up;
+    - swimming, after those (swim()): the file's own "Swimming" animation (a 4.1 s fluke stroke
+      cycle with flipper and body motion, its swing scaled by `amplitude`) sampled at `phases`
+      phases, each with `turns` sideways
+      bends of the spine (TURN, about the vertical) for curving into turns. Dive bend 0 is the
+      swim frame at phase calm_phase, so the two sets join without a jump there.
 
 Used for both sides of the sim, so they agree exactly:
   - write_obj(): one textured OBJ per bend level, which gz_whales shows in Gazebo;
@@ -15,7 +21,8 @@ Used for both sides of the sim, so they agree exactly:
     from above: the "exposed back" whale_sim turns into masks.
 
 Gazebo's own skeletal animation (actors) was tried first: Ogre crashed on NaN keyframes when the
-animation time was set from a plugin, hence the precomputed static poses.
+animation time was set from a plugin, hence the precomputed static poses (the mesh is only ~2400
+triangles, so even a hundred poses per whale cost the GPU next to nothing).
 """
 
 import json
@@ -26,6 +33,15 @@ import numpy as np
 
 # Spine joints of the Sketchfab rig, head to tail (locator3 is the root, at the head end)
 BEND = {'locator4': 0.22, 'locator5': 0.30, 'locator6': 0.38}  # rad at |b| = 1
+TURN = {'locator4': 0.08, 'locator5': 0.13, 'locator6': 0.18}  # rad at |turn| = 1 (sideways)
+
+
+def _axis_angle(axis, a):
+    x, y, z = axis / np.linalg.norm(axis)
+    c, s, C = np.cos(a), np.sin(a), 1 - np.cos(a)
+    return np.array([[c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+                     [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+                     [z * x * C - y * s, z * y * C + x * s, c + z * z * C]])
 
 
 def _quat_mat(q):
@@ -38,6 +54,16 @@ def _quat_mat(q):
 def _rx(a):
     c, s = np.cos(a), np.sin(a)
     return np.array([[1.0, 0, 0], [0, c, -s], [0, s, c]])
+
+
+def rpy_matrix(roll, pitch, yaw):
+    """Rz(yaw) Ry(pitch) Rx(roll), as Gazebo's fixed-axis RPY."""
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    return np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                     [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                     [-sp, cp * sr, cp * cr]])
 
 
 class _Glb:
@@ -71,27 +97,53 @@ class _Glb:
         o = self.bin + bv.get('byteOffset', 0)
         return self.b[o:o + bv['byteLength']]
 
-    def local(self, i, extra):
+    def animation(self, t):
+        """{node: rotation quaternion} of the first animation at time t (linear keys, looped)."""
+        a = self.j['animations'][0]
+        out = {}
+        for c in a['channels']:
+            if c['target']['path'] != 'rotation':
+                continue
+            smp = a['samplers'][c['sampler']]
+            ts, qs = self.acc(smp['input'])[:, 0], self.acc(smp['output'])
+            tt = ts[0] + (t - ts[0]) % (ts[-1] - ts[0])
+            k = int(np.clip(np.searchsorted(ts, tt) - 1, 0, len(ts) - 2))
+            f = (tt - ts[k]) / (ts[k + 1] - ts[k])
+            q0, q1 = qs[k], qs[k + 1]
+            if np.dot(q0, q1) < 0:
+                q1 = -q1
+            q = (1 - f) * q0 + f * q1
+            out[c['target']['node']] = q / np.linalg.norm(q)
+        return out
+
+    def anim_span(self):
+        a = self.j['animations'][0]
+        ts = self.acc(a['samplers'][a['channels'][0]['sampler']]['input'])[:, 0]
+        return ts[0], ts[-1]
+
+    def local(self, i, extra, anim=None):
         n = self.j['nodes'][i]
         if 'matrix' in n:
             return np.array(n['matrix']).reshape(4, 4).T
         M = np.eye(4)
-        R = _quat_mat(n.get('rotation', [0, 0, 0, 1]))
+        R = _quat_mat(anim[i] if anim and i in anim else n.get('rotation', [0, 0, 0, 1]))
         if i in extra:
             R = R @ extra[i]
         M[:3, :3] = R * np.array(n.get('scale', [1, 1, 1]))
         M[:3, 3] = n.get('translation', [0, 0, 0])
         return M
 
-    def world(self, i, extra):
-        M = self.local(i, extra)
+    def world(self, i, extra, anim=None):
+        M = self.local(i, extra, anim)
         while i in self.parent:
             i = self.parent[i]
-            M = self.local(i, extra) @ M
+            M = self.local(i, extra, anim) @ M
         return M
 
-    def meshes(self, extra=None):
-        """[(vertices (n, 3) in the file's world frame, faces (m, 3), uv (n, 2), skinned)]"""
+    def meshes(self, extra=None, anim=None):
+        """[(vertices (n, 3) in the file's world frame, faces (m, 3), uv (n, 2), skinned)]
+        extra: {node: 3x3} rotations applied in the node's own frame after its rotation;
+        anim: {node: quaternion} replacing the nodes' rest rotations (an animation frame)."""
         extra = extra or {}
         out = []
         for ni, n in enumerate(self.j['nodes']):
@@ -105,7 +157,7 @@ class _Glb:
                 if 'skin' in n:
                     sk = self.j['skins'][n['skin']]
                     ibm = self.acc(sk['inverseBindMatrices']).reshape(-1, 4, 4).transpose(0, 2, 1)
-                    Jm = np.array([self.world(jn, extra) @ ibm[k] for k, jn in enumerate(sk['joints'])])
+                    Jm = np.array([self.world(jn, extra, anim) @ ibm[k] for k, jn in enumerate(sk['joints'])])
                     J = self.acc(p['attributes']['JOINTS_0'])
                     W = self.acc(p['attributes']['WEIGHTS_0'])
                     W = W / W.sum(1, keepdims=True)
@@ -114,13 +166,13 @@ class _Glb:
                         vw += W[:, c:c + 1] * np.einsum('nij,nj->ni', Jm[J[:, c]], vh)
                     v = vw[:, :3]
                 else:
-                    v = (self.world(ni, extra) @ vh.T).T[:, :3]
+                    v = (self.world(ni, extra, anim) @ vh.T).T[:, :3]
                 out.append((v, f, uv, 'skin' in n))
         return out
 
 
 class WhaleMesh:
-    def __init__(self, path, length=9.0, levels=17):
+    def __init__(self, path, length=9.0, levels=17, phases=20, turns=5, amplitude=0.5):
         g = _Glb(path)
         rest = g.meshes()
         body = np.vstack([v for v, _, _, skinned in rest if skinned])
@@ -132,16 +184,51 @@ class WhaleMesh:
         self.levels = int(levels)
         self.bends = np.linspace(-1.0, 1.0, self.levels)
         self.texture = g.image(0)  # base colour
-        self.faces, self.uvs, self.verts = [], [], []  # verts[level] = list per sub-mesh
-        for k, b in enumerate(self.bends):
-            extra = {g.names.index(name): _rx(b * a) for name, a in BEND.items()}
-            meshes = g.meshes(extra)
+        self.phases, self.turns = int(phases), int(turns)
+        self.turn_values = np.linspace(-1.0, 1.0, self.turns)
+        t0, t1 = g.anim_span()
+        self.cycle = t1 - t0  # s, swim cycle at the animation's own pace
+        frames = [g.animation(t0 + self.cycle * p / self.phases) for p in range(self.phases)]
+        # stroke amplitude: the file's stroke lifts the flukes ~2 m (13 m whale) either way, out
+        # of the water on every beat when cruising; scale each joint's swing about its mean
+        for node in frames[0]:
+            qs = np.array([fr[node] for fr in frames])
+            qs[qs @ qs[0] < 0] *= -1
+            mean = qs.mean(0)
+            mean /= np.linalg.norm(mean)
+            for fr, q in zip(frames, qs):
+                q = mean + amplitude * (q - mean)
+                fr[node] = q / np.linalg.norm(q)
+        # calmest frame: the spine closest to its rest pose (dive bends build on it)
+        spine = [g.names.index(n) for n in BEND]
+
+        def dev(fr):
+            return sum(1 - abs(np.dot(fr[i], g.j['nodes'][i].get('rotation', [0, 0, 0, 1])))
+                       for i in spine if i in fr)
+        self.calm_phase = int(np.argmin([dev(fr) for fr in frames]))
+        calm = frames[self.calm_phase]
+        # sideways axis per spine joint: the file's vertical (y) in the joint's own frame
+        up = {}
+        for name in TURN:
+            i = g.names.index(name)
+            Rw = g.world(i, {}, calm)[:3, :3]
+            Rw = Rw / np.linalg.norm(Rw, axis=0)
+            up[g.names.index(name)] = Rw.T @ np.array([0.0, 1.0, 0.0])
+        self.faces, self.uvs, self.verts = [], [], []  # verts[pose] = list per sub-mesh
+        poses = [({g.names.index(n): _rx(b * a) for n, a in BEND.items()}, calm) for b in self.bends]
+        for p in range(self.phases):
+            for q in self.turn_values:
+                poses.append(({g.names.index(n): _axis_angle(up[g.names.index(n)], q * a)
+                               for n, a in TURN.items()}, frames[p]))
+        for k, (extra, anim) in enumerate(poses):
+            meshes = g.meshes(extra, anim)
             if k == 0:
                 self.faces = [f for _, f, _, _ in meshes]
                 self.uvs = [uv for _, _, uv, _ in meshes]
                 offs = np.cumsum([0] + [len(v) for v, _, _, _ in meshes])
                 self._all_faces = np.vstack([f + o for (_, f, _, _), o in zip(meshes, offs)])
             self.verts.append([self._to_gz(v) for v, _, _, _ in meshes])
+        self.poses = len(poses)
         self._all_verts = [np.vstack(vs) for vs in self.verts]
 
     def _to_gz(self, v):
@@ -149,17 +236,24 @@ class WhaleMesh:
         return np.c_[p[:, 2], p[:, 0], p[:, 1]]
 
     def level(self, bend):
+        """Pose index of the nearest dive bend."""
         return int(round((min(max(bend, -1.0), 1.0) + 1.0) / 2.0 * (self.levels - 1)))
 
+    def swim(self, phase, turn):
+        """Pose index of swim phase (cycles, any real) and sideways bend turn in [-1, 1]."""
+        p = int(round(phase * self.phases)) % self.phases
+        q = int(round((min(max(turn, -1.0), 1.0) + 1.0) / 2.0 * (self.turns - 1)))
+        return self.levels + p * self.turns + q
+
     def write_obj(self, out_dir):
-        """bend_<k>.obj for every level (+ whale.mtl, whale.png) in out_dir; returns the paths."""
+        """pose_<k>.obj for every pose (+ whale.mtl, whale.png) in out_dir; returns the paths."""
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, 'whale.png'), 'wb') as f:
             f.write(self.texture)
         with open(os.path.join(out_dir, 'whale.mtl'), 'w') as f:
             f.write('newmtl skin\nKa 1 1 1\nKd 1 1 1\nKs 0.15 0.15 0.15\nNs 20\nmap_Kd whale.png\n')
         paths = []
-        for k in range(self.levels):
+        for k in range(self.poses):
             lines, vo = ['mtllib whale.mtl', 'usemtl skin'], 1
             for p, fc, uv in zip(self.verts[k], self.faces, self.uvs):
                 nrm = np.zeros_like(p)
@@ -172,25 +266,24 @@ class WhaleMesh:
                 lines += [f'vn {a:.4f} {b:.4f} {c:.4f}' for a, b, c in nrm]
                 lines += ['f ' + ' '.join(f'{i + vo}/{i + vo}/{i + vo}' for i in tri) for tri in fc]
                 vo += len(p)
-            path = os.path.join(out_dir, f'bend_{k:02d}.obj')
+            path = os.path.join(out_dir, f'pose_{k:03d}.obj')
             with open(path, 'w') as f:
                 f.write('\n'.join(lines) + '\n')
             paths.append(path)
         return paths
 
-    def posed(self, level, x, y, z, yaw, pitch, scale=1.0):
-        """World vertices (Gazebo world / ENU) of the whole mesh at a bend level and pose
-        (roll 0, pitch > 0 = nose down, as Gazebo's RPY)."""
-        cy, sy, cp, sp = np.cos(yaw), np.sin(yaw), np.cos(pitch), np.sin(pitch)
-        R = np.array([[cy * cp, -sy, cy * sp], [sy * cp, cy, sy * sp], [-sp, 0.0, cp]])
+    def posed(self, level, x, y, z, yaw, pitch, scale=1.0, roll=0.0):
+        """World vertices (Gazebo world / ENU) of the whole mesh at a pose index and pose
+        (pitch > 0 = nose down, roll > 0 = left side up, as Gazebo's RPY)."""
+        R = rpy_matrix(roll, pitch, yaw)
         return scale * self._all_verts[level] @ R.T + np.array([x, y, z])
 
-    def footprint(self, level, x, y, z, yaw, pitch, scale=1.0, res=0.15, depth=0.0):
+    def footprint(self, level, x, y, z, yaw, pitch, scale=1.0, res=0.15, depth=0.0, roll=0.0):
         """Cells (seen from above) where the posed whale's top surface is above z = -depth
         (depth > 0: also the shallow parts under the water, which can be seen from the air).
         Returns (x0, y0, grid) with grid[row = y, col = x] boolean and cell (i, j) centred at
         (x0 + (j + 0.5) res, y0 + (i + 0.5) res); None if nothing is above water."""
-        V = self.posed(level, x, y, z, yaw, pitch, scale)
+        V = self.posed(level, x, y, z, yaw, pitch, scale, roll)
         F = self._all_faces
         tz = V[F][:, :, 2]
         keep = tz.max(1) > -depth

@@ -701,7 +701,16 @@ radar altimeter. The sim reproduces both so remora runs unchanged:
 
 ## Sea visuals (added 2026-12-11)
 - **Whales:** 6 by default, total length uniform in 10-17 m (`length_min`/`length_max`). Rigged
-  mesh via `whale_mesh.py` (17 precomputed spine-bend levels, swapped in Gazebo); no shadows.
+  blue_whale mesh via `whale_mesh.py`, no shadows. Gazebo can't deform a static mesh, so poses
+  are baked:
+  - 20 phases of the file's own "Swimming" animation (4.1 s cycle, swing scaled by
+    `swim_amplitude` 0.5 so the flukes stay under while cruising), times 5 sideways turn bends;
+  - 17 dive bends built on the cycle's calm frame.
+  - That is 117 poses x 6 whales, all spawned at once and parked at `PARK` (2e4, 2e4), outside
+    every camera's view, so parked models aren't drawn. The mesh is ~2400 triangles.
+  - `whale_sim.Swimming` picks the pose. The tail beat is paced by speed and size, the body curves
+    with turn rate / speed and banks slightly. Before a dive the whale finishes its stroke and
+    straightens out, then the dive bend eases in, so there is no jump. The masks use the same pose.
 - **Underwater:** `sea_surface` is a transparent surface, three tinted transparent layers and an
   opaque floor at 3.2 m, so shallow whales show through and fade by about 3 m. **Transparent
   visuals are drawn in declaration order**: keep the layers declared deepest first.
