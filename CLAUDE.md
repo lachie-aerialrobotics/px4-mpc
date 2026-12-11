@@ -602,3 +602,27 @@ the detector's tracking: **the contract is a ground mask only**, with no identit
 - **Kill patterns:** stop_mpc_demo.sh and test_mpc_headless.sh must include
   `[p]x4_mpc/whale_sim`. Before that was added, stale whale_sims survived the tests and
   published a second set of whales.
+
+## Simulated GPS (PX4 fork, gz_bridge; added 2026-12-10)
+The real drone has a Here4 with **no RTK base**, so the sim GPS models an uncorrected receiver.
+`src/modules/simulation/gz_bridge` in PX4-Autopilot-AAM (`GZBridge.cpp`, `parameters.c`) replaces
+the old hard-coded noise (a few cm, settles in under a second) with these parameters:
+- `SIM_GPS_RATE` 10 Hz: decimates gz navsat, which runs at 30 Hz in the model sdf.
+- `SIM_GPS_DELAY` 110 ms: matches the `EKF2_GPS_DELAY` default. The output is queued and released
+  from the IMU callback.
+- Position error: Gauss-Markov wander `SIM_GPS_H_SD` 0.7 m (per axis) / `SIM_GPS_V_SD` 1.5 m with
+  `SIM_GPS_TAU` 120 s, plus white noise `SIM_GPS_WN` 0.05 m.
+- `SIM_GPS_VEL_SD` 0.05 m/s: white velocity noise.
+- The reported eph / epv / s_variance follow the noise settings.
+
+For a clean GPS, set the SD parameters to 0.
+
+Checked from the flight logs (`vehicle_gps_position` at 10 Hz; `sensor_gps` is only logged at 1 Hz):
+- Over a 73 s flight the EKF position drifted from truth by up to 0.5–0.6 m horizontally and 1.1 m
+  vertically. Velocity error was 0.1 m/s std.
+- The delay shift is exact. Truth vs GPS already had about a -35 ms offset, so the net is about 80 ms.
+- The base test and the whale wander test still PASS.
+
+The whale masks are still projected with the EKF pose, so GPS error does not reach the tracker. A
+real camera's masks would show the drift as slow apparent whale motion (about 0.1 m/s). Making the
+sim match would mean projecting from the truth pose: see the whale_sim notes.
