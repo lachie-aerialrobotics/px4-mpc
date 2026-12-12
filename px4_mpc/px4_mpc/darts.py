@@ -29,6 +29,8 @@ DART_RADIUS = 0.020   # 40 mm wide (twice the real 20 mm, to be seen on the vide
 DART_LENGTH = 0.300   # 300 mm long (twice the real 150 mm)
 MUZZLE = 0.25         # launcher tube length [m]
 LAUNCHER_DEG = 67.0   # remora's launcher_tf pitch: the reticle's straight line
+WATER_DRAG = 2.5      # [1/m] quadratic drag under water: dv/dt = -k |v| v
+BUOYANCY = 3.0        # [m/s^2] net upward acceleration under water (the dart floats)
 TETHER_MAX = 12.0     # [m]
 TETHER_SEG = 0.25     # link length [m]
 TETHER_REEL = 1.0     # spool speed [m/s]
@@ -178,6 +180,8 @@ class Tether:
             self.x[-1] = m
             self.xp[-1] = m
             wet = self.x[:, 2] < 0.0                 # floats: on the surface, with water drag
+            if dart_p is not None:
+                wet[0] = False
             if wet.any():
                 self.x[wet, 2] = 0.0
                 self.xp[wet, 2] = 0.0
@@ -193,7 +197,11 @@ class Tether:
                     corr = d * k_[:, None]
                     self.x[i] += corr * wi[:, None]
                     self.x[i + 1] -= corr * wj[:, None]
-            self.x[self.x[:, 2] < 0.0, 2] = 0.0
+            under = self.x[:, 2] < 0.0
+            if dart_p is not None:
+                under[0] = False                     # a plunging dart is under the surface
+                self.x[0] = dp
+            self.x[under, 2] = 0.0
         self.prev_muzzle = muzzle.copy()
         self.prev_dart = None if dart_p is None else np.asarray(dart_p, float).copy()
         # display copy: low-passed; the ends follow exactly (no lag at the drone or the dart)
@@ -315,6 +323,28 @@ class Darts:
         d.v = d.v + a * dt
         return p0
 
+    def _enter_water(self, d, where):
+        """Water entry (nothing solid hit): the dart goes under, slowed hard by the water, then
+        rises nose first and floats (_plunge_step)."""
+        d.state, d.t = 'plunge', 0.0
+        d.p = np.array(where, float)
+        d.p[2] = min(d.p[2], -0.01)
+
+    def _plunge_step(self, d, dt, on_tether):
+        n = max(1, int(math.ceil(dt / 0.005)))
+        h = dt / n
+        for _ in range(n):
+            a = -WATER_DRAG * np.linalg.norm(d.v) * d.v + np.array([0.0, 0.0, BUOYANCY])
+            d.p = d.p + d.v * h
+            d.v = d.v + a * h
+            if d.p[2] >= 0.0 and d.v[2] > 0.0:  # back at the surface: floats
+                self._float(d, d.p)
+                if on_tether:
+                    d.state = 'hang'
+                return
+        if np.linalg.norm(d.v) > 0.05:
+            self._align(d)
+
     def _float(self, d, where):
         d.state, d.t = 'float', 0.0
         d.p = np.array([where[0], where[1], 0.0])
@@ -336,6 +366,9 @@ class Darts:
                 d.v[:] = 0.0
             if d.state == 'hang':
                 continue  # moved with the tether below
+            if d.state == 'plunge':
+                self._plunge_step(d, dt, on_tether)
+                continue
             if d.state == 'float':
                 ph = 2 * math.pi * d.t / 2.7 + d.bob
                 d.p[2] = 0.004 * math.sin(ph)
@@ -375,9 +408,7 @@ class Darts:
                         if self.log:
                             self.log.info(f'dart {d.name} hit the water at ({where[0]:.1f}, '
                                           f'{where[1]:.1f})')
-                    self._float(d, where)
-                    if on_tether:
-                        d.state = 'hang'
+                    self._enter_water(d, where)
                     break
         self._step_tether(dt, muzzle, spool)
 

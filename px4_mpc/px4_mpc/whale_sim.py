@@ -225,12 +225,12 @@ class Swimming:
         # the animation's own pace at 2 m/s for a 13 m whale; faster when swimming faster,
         # slower for bigger whales
         rate = min(max(0.35 + 0.325 * speed, 0.45), 1.8) * math.sqrt(13.0 / length) / m.cycle
-        curve = min(max(turn_rate / max(speed, 0.5) * length / 0.6, -1.0), 1.0)
+        curve = min(max(turn_rate / max(speed, 0.5) * length / 0.45, -1.0), 1.0)
         starting_dive = abs(bend) > 0.04 and not self.diving
         if starting_dive:  # straighten out too: the dive arches have no turn
             curve, tau = 0.0, 0.3
         else:
-            tau = 1.5
+            tau = 1.0
         if self.change is None:  # (a fin change holds the turn)
             self.turn += (curve - self.turn) * (1.0 - math.exp(-dt / tau))
         calm = m.calm_phase / m.phases
@@ -268,7 +268,8 @@ class Swimming:
             self.anim = ('dive', self.fin, self.bend, self.bend_rate)
         else:
             self.bend, self.bend_rate = m.swim_bend, 0.0
-            self.pose, self.roll = m.swim(self.phase, self.turn), -0.12 * self.turn
+            # banks into the turn (roll > 0 = left side up; turn > 0 = turning left): ~17 deg
+            self.pose, self.roll = m.swim(self.phase, self.turn), -0.30 * self.turn
             if self.change is not None:
                 self.anim = ('fin', self.fin, self.change[0], self.cycles - self.change[1],
                              self.rate)
@@ -440,6 +441,11 @@ class WhaleSim(Node):
             'bend_levels': 17, 'swim_phases': 20, 'turn_levels': 5, 'swim_amplitude': 0.5,
             'swim_bend': -0.3,
             'cruise_depth': 0.65, 'dives': True, 'visible_depth': 1.5,
+            # Gazebo's water dims a whale the same at any viewing angle; real water hides it at
+            # low angles (long path through the water, Fresnel reflection). With refraction on,
+            # each whale is drawn at the depth giving that attenuation along the drone camera's
+            # line of sight (render only: physics, darts and masks use the true depth).
+            'refraction': True, 'refraction_back': 0.25, 'refraction_max': 10.0,
             'effects': True, 'wind_speed': 2.0, 'wind_dir_deg': 30.0, 'blow_puffs': 16,
             'puff_slots': 48,
             'calves': 2, 'calf_size_min': 0.35, 'calf_size_max': 0.45,
@@ -713,13 +719,18 @@ class WhaleSim(Node):
                                          self.cfg['whale_length'] * w.scale, w.heading)
                 puffs = self.blows.step(dt)
             states = []
+            cam = None
+            if self.cfg['refraction']:
+                vs = self.gz.vehicle_state()
+                cam = None if vs is None else vs[0]
             for (x, y), yaw, w in zip(poses, headings, self.whales):
                 if t > 0.0:
                     self.vertical(w, t, held)  # at this rate too, for smooth rises and dives
                 sw = w.swimming
                 _, roll = sw.update(t, 0.0 if not moving else w.speed, w.turn_rate, w.bend,
                                     w.scale)
-                states.append((x, y, w.z, yaw, w.pitch, roll) + clip_time(self.clip, sw.anim))
+                z = self.apparent_z(w, x, y, cam) if cam is not None else w.z
+                states.append((x, y, z, yaw, w.pitch, roll) + clip_time(self.clip, sw.anim))
             self.gz.update_meshes(t, states, [w.scale for w in self.whales], foams, puffs,
                                   self.blows.size if self.cfg['effects'] else None)
             try:
@@ -738,6 +749,33 @@ class WhaleSim(Node):
         else:
             self.gz.update([(x, y, w.heading, w.length, w.width)
                             for (x, y), w in zip(poses, self.whales)])
+
+    def apparent_z(self, w, x, y, cam):
+        """The depth to draw whale w at so the drone camera at cam sees it as dimmed as real
+        water would: its top's depth times the path length through the water (1 / sin of the
+        viewing elevation), plus the Fresnel transmission loss; a back above the water settles
+        until only refraction_back m of it shows from low angles."""
+        if self.mesh is None:
+            return w.z
+        top = getattr(self, '_whale_top', None)
+        if top is None:  # height of the body's top above its origin, per unit scale
+            V = self.mesh.posed(0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            top = self._whale_top = float(V[:, 2].max())
+        z_top = w.z + top * w.scale
+        horiz = math.hypot(x - cam[0], y - cam[1])
+        sin_e = max(cam[2] - min(z_top, 0.0), 0.01) / math.hypot(horiz, cam[2] - min(z_top, 0.0))
+        f = min(1.0 / max(sin_e, 1e-3), self.cfg['refraction_max'])
+        if z_top < 0.0:  # submerged
+            cos_i = sin_e                               # incidence from the vertical
+            sin_t = math.sqrt(max(0.0, 1 - cos_i * cos_i)) / 1.33
+            cos_t = math.sqrt(1 - sin_t * sin_t)
+            rs = ((cos_i - 1.33 * cos_t) / (cos_i + 1.33 * cos_t)) ** 2
+            rp = ((cos_t - 1.33 * cos_i) / (cos_t + 1.33 * cos_i)) ** 2
+            T = max(1.0 - 0.5 * (rs + rp), 1e-3)        # unpolarised Fresnel transmission
+            push = (f - 1.0) * (-z_top) - math.log(T) * 1.0  # ~1 m e-folding in the layers
+        else:            # back out of the water: settle, keeping refraction_back m showing
+            push = max(0.0, z_top - self.cfg['refraction_back']) * (1.0 - sin_e)
+        return w.z - push
 
     def vertical(self, w, t, held):
         """Update a mesh whale's depth, pitch and dive bend for sim time t."""

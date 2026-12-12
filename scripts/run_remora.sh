@@ -20,18 +20,25 @@ for _ in $(seq 1 120); do
     sleep 1
 done
 sleep 5
-# ...and if it still missed the stream (no connection 20 s after starting), start remora again.
+# ...and camera_node never retries, so watch it for the whole run: if it isn't connected to the
+# SIYI video for 20 s (missed the stream at startup, or the stream died, e.g. while Gazebo
+# stalled loading models), start remora again.
 connected() { ss -tnp state established 2>/dev/null | grep 'camera_node' | grep -q ':8554 '; }
-for try in 1 2 3 4 5; do
+restarts=0
+while :; do
     ros2 launch remora_targeting remora_sim_launch.py "$@" &
     pid=$!
-    for _ in $(seq 1 20); do connected && break; sleep 1; done
-    if connected || ! kill -0 $pid 2>/dev/null; then
-        wait $pid
-        break
-    fi
-    echo "run_remora: camera_node didn't connect to the SIYI video (try $try): restarting remora"
+    lost=0
+    while kill -0 $pid 2>/dev/null; do
+        sleep 2
+        if connected; then lost=0; else lost=$((lost + 2)); fi
+        [ $lost -ge 20 ] && break
+    done
+    if ! kill -0 $pid 2>/dev/null; then wait $pid; break; fi   # ended by itself (a stop): done
+    restarts=$((restarts + 1))
+    echo "run_remora: camera_node not connected to the SIYI video for 20 s: restarting remora ($restarts)"
     kill -INT $pid; wait $pid
+    [ $restarts -ge 20 ] && { echo "run_remora: giving up after $restarts restarts"; break; }
     sleep 3
 done
 exit 0

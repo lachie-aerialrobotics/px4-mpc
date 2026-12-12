@@ -34,7 +34,9 @@ import numpy as np
 
 # Spine joints of the Sketchfab rig, head to tail (locator3 is the root, at the head end)
 BEND = {'locator4': 0.22, 'locator5': 0.30, 'locator6': 0.38}  # rad at |b| = 1
-TURN = {'locator4': 0.08, 'locator5': 0.13, 'locator6': 0.18}  # rad at |turn| = 1 (sideways)
+# rad at |turn| = 1 (sideways); negative so a left turn (turn > 0) swings the tail to the inside
+# of the turn (the body curves round the turn centre), ~37 deg over the tail at full turn
+TURN = {'locator4': -0.13, 'locator5': -0.21, 'locator6': -0.30}
 # Pectoral fins (left, right: mirror sign) and their pose range, as (sweep back about the
 # vertical, lift about the body axis) in rad on top of the file's own: fin pose 0 = tucked along
 # the flanks, 1 = splayed out sideways (the file's rest is ~0.7)

@@ -760,6 +760,21 @@ The user's real Herelink flies the sim, as on the real drone:
 - run_remora.sh restarts remora (up to 5x) if camera_node isn't connected to the SIYI RTSP 20 s
   after starting (it never retries; a 0 fps "to Herelink" on the board is this).
 
+## Water optics, dart water entry, whale turns (added 2026-12-12, later)
+- Low-angle opacity: sea_ripples spawns its 24 frames at 5 transparency levels (0.35 -> 0) and
+  picks the level from the gimbal camera's look angle (/siyi/attitude): contrast of something
+  0.5 m down against the reflected sky (Fresnel, sky ~15x the light from under the water).
+  36 x 8 = 288 models cost ~25 % frame rate; 120 is the compromise.
+- whale_sim `refraction`: each whale is drawn deeper by the line-of-sight path factor (render
+  only; physics, darts and masks use the true depth); backs keep refraction_back m showing.
+- Darts hitting only water plunge (quadratic drag, buoyancy) to ~1.1 m, rise and float.
+- Whale turns: TURN in whale_mesh.py was the wrong sign (tail swung outward); now negative and
+  ~1.6x; bank -0.30 x turn; turn gain length/0.45, tau 1.0 s.
+- sea.sdf magnetic_field was still Zurich's after the move to Exmouth: EKF2 rejected GPS (mag
+  inconsistent), dead-reckoned, and aborted climbs ("invalid setpoints", blind land /
+  termination). Now Exmouth's field from PX4's own WMM tables. Keep it in step with the origin.
+- run_remora.sh watches camera_node for the whole run (restart after 20 s disconnected).
+
 ## Moving water, loading banner, dark drone (added 2026-12-12)
 - `sea_ripples` (started with sea_lighting): 36 frames of a 3 s looping wind-ripple normal map
   (capillary-gravity dispersion, 0.25-4 m, 11 deg mean slope like the old static map), cached in
