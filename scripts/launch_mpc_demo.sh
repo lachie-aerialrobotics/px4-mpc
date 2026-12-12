@@ -124,6 +124,10 @@ rm -f "$READY_FILE"
 SPAWNED_FILE="$HOME/px4_ws/.whales_spawned"
 rm -f "$SPAWNED_FILE"
 [ $WHALES = 1 ] && MPC_ARGS+=(whale_spawned_file:="$SPAWNED_FILE")
+# sea_ripples (sea world) creates this once its moving-ripple frames are in Gazebo
+RIPPLES_FILE="$HOME/px4_ws/.sea_ripples"
+rm -f "$RIPPLES_FILE"
+[ "$WORLD" = sea ] && MPC_ARGS+=(sea_ripples_file:="$RIPPLES_FILE")
 [ $REAL = 1 ] && [ $FLY = 1 ] && [ $HERELINK = 1 ] && MPC_ARGS+=(herelink_ready_file:="$READY_FILE")
 
 cd /mnt/c || exit 1
@@ -134,7 +138,14 @@ REMORA_ARGS=(); [ $HERELINK = 1 ] && REMORA_ARGS=(--herelink)
 FIRST=(--title "Sim" wsl.exe -d "$DISTRO" -- "$SCRIPTS/launch_sim.sh" "${SIM_ARGS[@]}")
 FOCUS=()
 if [ "${STATUS:-1}" = 1 ]; then
+    EXPECT=()   # loading stages the status board waits for
+    [ $WHALES = 1 ] && EXPECT+=(whales)
+    [ "$WORLD" = sea ] && EXPECT+=(ripples)
+    [ $REAL = 1 ] && [ $FLY = 1 ] && EXPECT+=(climb)
+    [ $REAL = 1 ] && [ $HERELINK = 1 ] && EXPECT+=(video)
+    EXPECT_S="$(IFS=,; echo "${EXPECT[*]}")"
     FIRST=(--title "Status" wsl.exe -d "$DISTRO" -- "$SCRIPTS/run_status.sh" "${WORLD:-default}"
+           "${EXPECT_S:-none}" "$START_ALT"
            \; new-tab "${FIRST[@]}")
     FOCUS=(\; focus-tab -t 0)
 fi
@@ -147,6 +158,7 @@ if [ $FLY = 1 ]; then
     # Detached, so it keeps going after this launcher (or the terminal that ran it) exits.
     FLY_ARGS=(180); [ $REAL = 1 ] && FLY_ARGS=(--position --alt "$START_ALT" --ready-file "$READY_FILE" 180)
     [ $REAL = 1 ] && [ $WHALES = 1 ] && FLY_ARGS=(--wait-file "$SPAWNED_FILE" "${FLY_ARGS[@]}")
+    [ $REAL = 1 ] && [ "$WORLD" = sea ] && FLY_ARGS=(--wait-file "$RIPPLES_FILE" "${FLY_ARGS[@]}")
     setsid nohup "$SCRIPTS/auto_fly.sh" "${FLY_ARGS[@]}" >"$HOME/px4_ws/auto_fly.log" 2>&1 < /dev/null &
     echo "auto-fly started: takes off once everything is ready (log: ~/px4_ws/auto_fly.log)"
 fi

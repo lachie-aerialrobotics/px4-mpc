@@ -97,6 +97,8 @@ def generate_launch_description():
                            H.265 RTSP on rtsp://<host>:8554/main.264); the launch scripts set it.
       sea_lighting (default false): run sea_lighting (random sun and cloud cover per run, sun glare on
                            the sea world); the launch scripts set it with the sea world.
+                           It also starts sea_ripples (moving ripples on the sea surface;
+                           sea_ripples_file: created once its frames are in Gazebo).
       herelink (default false): run herelink_rc: the Herelink controller (forwarded by
                            scripts/herelink_bridge.py on Windows) as PX4's RC, with the real
                            drone's RC parameters, and its gimbal wheel steering siyi_sim
@@ -141,6 +143,17 @@ def generate_launch_description():
         DeclareLaunchArgument('herelink', default_value='false'),
         DeclareLaunchArgument('herelink_ready_file', default_value=''),
         DeclareLaunchArgument('whale_spawned_file', default_value=''),
+        DeclareLaunchArgument('sea_ripples_file', default_value=''),
+        Node(
+            package='px4_mpc',
+            executable='sea_ripples',
+            name='sea_ripples',
+            output='screen',
+            emulate_tty=True,
+            parameters=[{'ready_file': ParameterValue(LaunchConfiguration('sea_ripples_file'),
+                                                       value_type=str)}],
+            condition=IfCondition(LaunchConfiguration('sea_lighting')),
+        ),
         Node(
             package='px4_mpc',
             executable='herelink_rc',

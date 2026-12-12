@@ -11,7 +11,7 @@
 #        With --alt H, the takeoff goes to H m (MIS_TAKEOFF_ALT, reset to its default afterwards)
 #        and the sticks can't interrupt it (COM_RC_OVERRIDE 0 during the climb); with
 #        --ready-file F, F is created once the drone hovers there (herelink_rc waits for it).
-#        --wait-file F: don't take off before F exists (whale_sim creates it once its Gazebo
+#        --wait-file F (repeatable): don't take off before F exists (whale_sim creates it once its Gazebo
 #        models are spawned: loading them stalls Gazebo, which must not happen mid-takeoff).
 
 POSITION=0; ALT=; READY_FILE=; WAIT_FILE=
@@ -20,7 +20,7 @@ while [ $# -gt 0 ]; do
         --position) POSITION=1; shift ;;
         --alt) ALT="$2"; shift 2 ;;
         --ready-file) READY_FILE="$2"; shift 2 ;;
-        --wait-file) WAIT_FILE="$2"; shift 2 ;;
+        --wait-file) WAIT_FILE="$WAIT_FILE $2"; shift 2 ;;  # repeatable
         *) break ;;
     esac
 done
@@ -64,9 +64,11 @@ if [ $POSITION = 1 ]; then
     trap restore EXIT
     if [ -n "$WAIT_FILE" ]; then
         log "waiting for the whales to be spawned in Gazebo..."
-        until [ -e "$WAIT_FILE" ]; do
-            [ $SECONDS -ge $deadline ] && { log "timed out waiting for $WAIT_FILE"; exit 1; }
-            sleep 1
+        for wf in $WAIT_FILE; do
+            until [ -e "$wf" ]; do
+                [ $SECONDS -ge $deadline ] && { log "timed out waiting for $wf"; exit 1; }
+                sleep 1
+            done
         done
         sleep 3
     fi

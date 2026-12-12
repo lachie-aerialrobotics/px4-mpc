@@ -760,6 +760,22 @@ The user's real Herelink flies the sim, as on the real drone:
 - run_remora.sh restarts remora (up to 5x) if camera_node isn't connected to the SIYI RTSP 20 s
   after starting (it never retries; a 0 fps "to Herelink" on the board is this).
 
+## Moving water, loading banner, dark drone (added 2026-12-12)
+- `sea_ripples` (started with sea_lighting): 36 frames of a 3 s looping wind-ripple normal map
+  (capillary-gravity dispersion, 0.25-4 m, 11 deg mean slope like the old static map), cached in
+  ~/px4_ws/.cache/sea_ripples, spawned as copies of the water surface and swapped at 12 Hz. The
+  static surface is now its own model `sea_water` in sea.sdf (parked once frames are in).
+  Touches ~/px4_ws/.sea_ripples when spawned; auto_fly `--wait-file` (repeatable) waits for it
+  and the whales.
+- sim_status loading banner: stages Gazebo, PX4, preflight, then `expect` (whales, ripples,
+  climb, video) from launch_mpc_demo.sh; READY TO FLY + bell when done.
+- x500_base frame mesh (shared by all x500 models in the fork): legs dark grey (ambient AND
+  diffuse: the light ambient alone kept them pale), less specular; launcher matte 6 % grey.
+- Tether: fixed 1/120 s steps (Verlet jitters with varying dt), more damping, drawn from a 50 ms
+  low-passed copy: ~2.5x less frame-to-frame jitter.
+- stop_mpc_demo.sh kills run_remora.sh first: its camera retry loop otherwise relaunches remora
+  during a stop, leaving a stale copy that fights the next run's camera (0 fps to the Herelink).
+
 ## Sea visuals (added 2026-12-11)
 - **Whales:** 6 by default, total length uniform in 10-17 m (`length_min`/`length_max`). Rigged
   blue_whale mesh via `whale_mesh.py`, no shadows. Gazebo can't deform a static mesh, so poses

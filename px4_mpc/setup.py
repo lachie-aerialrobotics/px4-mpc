@@ -37,6 +37,7 @@ setup(
             'sea_lighting = px4_mpc.sea_lighting:main',
                 'herelink_rc = px4_mpc.herelink_rc:main',
                 'sim_status = px4_mpc.sim_status:main',
+                'sea_ripples = px4_mpc.sea_ripples:main',
         ],
     },
 )

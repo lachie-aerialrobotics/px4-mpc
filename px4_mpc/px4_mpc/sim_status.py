@@ -14,6 +14,12 @@ Shows, redrawn twice a second:
     from the nearest whale), shots the tether stopped short, hit rate, and each landing's
     distance from remora's straight-line aim point; the latest events; PX4's latest messages.
 Every dart outcome is appended to ~/px4_ws/dart_log.csv.
+
+Loading banner (top line) until the sim is ready to fly: Gazebo, PX4, preflight checks (EKF,
+sensors), then whatever `expect` lists (comma separated): whales (whale_sim's spawned file),
+ripples (sea_ripples' file), climb (the auto takeoff to the start altitude, ending in Position
+mode with the Herelink released: ready_file), video (remora's video reaching the Herelink).
+launch_mpc_demo.sh sets `expect` from its options.
 """
 import csv
 import json
@@ -95,6 +101,17 @@ class SimStatus(Node):
         self.spool_ch = self.declare_parameter('spool_channel', 15).value
         self.trigger_ch = self.declare_parameter('trigger_channel', 16).value
         self.threshold = self.declare_parameter('threshold', 1900).value
+        self.expect = [e.strip() for e in
+                       self.declare_parameter('expect', '').value.split(',') if e.strip()]
+        self.whales_file = os.path.expanduser(
+            self.declare_parameter('whales_file', '~/px4_ws/.whales_spawned').value)
+        self.ripples_file = os.path.expanduser(
+            self.declare_parameter('ripples_file', '~/px4_ws/.sea_ripples').value)
+        from rcl_interfaces.msg import ParameterDescriptor
+        self.start_alt = float(self.declare_parameter(  # the launcher may pass 20 or 20.5
+            'start_alt', 20.0, ParameterDescriptor(dynamic_typing=True)).value)
+        self.t_start = time.monotonic()
+        self.t_ready = None
 
         self.started = time.strftime('%Y-%m-%d %H:%M:%S')
         self.stats = None          # (sim_time, rtf, paused, wall time received)
@@ -237,15 +254,69 @@ class SimStatus(Node):
                     self.proc = p
                     p.cpu_percent()
                     break
-        gz = f'  Gazebo {self.proc.cpu_percent():.0f}%' if self.proc is not None else ''
+        n = psutil.cpu_count() or 1
+        gz = ''
+        if self.proc is not None:  # process CPU is per thread (100% = one thread busy), as in top
+            c = self.proc.cpu_percent() / 100.0
+            gz = f'  Gazebo {c:.1f} of {n} threads ({100 * c / n:.0f}% of the machine)'
         mem = psutil.virtual_memory()
-        return (f'CPU {psutil.cpu_percent():.0f}% ({psutil.cpu_count()} threads){gz}  '
+        return (f'CPU {psutil.cpu_percent():.0f}% of {n} threads{gz}  '
                 f'RAM {mem.used / 2**30:.1f}/{mem.total / 2**30:.1f} GB')
 
     @staticmethod
     def fps(v, want=20.0):
         col = G if v >= want else Y if v >= want / 2 else R
         return f'{col}{v:4.1f}{X}'
+
+    def stages(self, now):
+        """[(label, done, detail)] of the loading sequence, in order."""
+        st = self.status if self.status is not None and self.rates['px4'].hz() > 0.2 else None
+        gz = self.stats is not None and now - self.stats[3] < 3
+        out = [('Gazebo', gz, ''), ('PX4', st is not None, ''),
+               ('preflight checks (EKF, sensors)', bool(st and st.pre_flight_checks_pass), '')]
+        if 'whales' in self.expect:
+            out.append(('whales in Gazebo', os.path.exists(self.whales_file), ''))
+        if 'ripples' in self.expect:
+            out.append(('moving water', os.path.exists(self.ripples_file), ''))
+        if 'climb' in self.expect:
+            alt = -self.lpos.z if self.lpos is not None else 0.0
+            climbing = bool(st and st.nav_state == 17)
+            detail = f'{alt:.0f} / {self.start_alt:.0f} m' if climbing else ''
+            out.append((f'take off and climb to {self.start_alt:.0f} m',
+                        os.path.exists(self.ready_file), detail))
+        if 'video' in self.expect:
+            v = self.video
+            out.append(('video to the Herelink', bool(v and now - v[3] < 3 and v[0] > 5), ''))
+        return out
+
+    def banner(self, now):
+        stages = self.stages(now)
+        done = 0
+        for _, ok, _ in stages:
+            if not ok:
+                break
+            done += 1
+        n = len(stages)
+        if done == n:
+            if self.t_ready is None:
+                self.t_ready = now
+                sys.stdout.write('\a')  # terminal bell: ready
+            return [f'{G}{B} READY TO FLY {X}  {DIM}(loaded in '
+                    f'{self.t_ready - self.t_start:.0f} s){X}']
+        self.t_ready = None
+        label, _, detail = stages[done]
+        width = 30
+        fill = int(width * done / n)
+        spin = '|/-\\'[int(now * 4) % 4]
+        bar = f'{G}{"#" * fill}{X}{DIM}{"." * (width - fill)}{X}'
+        lines = [f'{Y}{B} LOADING {spin}{X} [{bar}] {done}/{n}  {label}'
+                 + (f' ({detail})' if detail else '') + f'...  {DIM}{now - self.t_start:.0f} s{X}']
+        lines.append('   ' + '  '.join(f'{G}+{X} {l}' if ok else f'{DIM}- {l}{X}'
+                                       for l, ok, _ in stages))
+        if 'climb' in self.expect:
+            lines.append(f'   {DIM}the Herelink stays blank until READY (sticks are locked during the climb; '
+                         f'leave the mode switch alone){X}')
+        return lines
 
     def draw(self):
         cols = shutil.get_terminal_size((100, 40)).columns
@@ -265,6 +336,7 @@ class SimStatus(Node):
         else:
             sim = f'{R}Gazebo not running{X}'
         out.append(f'{B} REMORA SIM STATUS{X}   {time.strftime("%H:%M:%S")}   {sim}')
+        out.extend(self.banner(now))
         head('Simulation')
         out.append(f'  {self.cpu()}')
         r = self.rates

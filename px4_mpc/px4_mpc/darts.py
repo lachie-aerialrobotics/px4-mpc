@@ -104,18 +104,31 @@ class Dart:
 
 class Tether:
     """Position-based-dynamics chain: node 0 = the dart, node n = the muzzle (pinned). Every link
-    is TETHER_SEG long except the last (at the muzzle), which takes the remainder of `length`."""
-    SUB, ITER = 4, 8
+    is TETHER_SEG long except the last (at the muzzle), which takes the remainder of `length`.
+    Stepped at a fixed H (Verlet jitters when its step varies), the pinned end and a flying dart
+    moved smoothly across the frame's substeps; drawn from xs, x low-passed over SMOOTH s, which
+    hides any residual tremor without changing the physics."""
+    H, ITER = 1.0 / 120.0, 10
+    DRAG = 0.985    # velocity kept per H step (air)
+    SMOOTH = 0.05   # [s] display low-pass
 
     def __init__(self):
         self.active = False
         self.length = 0.0
+        self.acc = 0.0
+        self.prev_muzzle = None
+        self.prev_dart = None
+        self.xs = None
 
     def attach(self, dart_p, muzzle):
         self.active = True
         self.length = max(float(np.linalg.norm(dart_p - muzzle)), 0.01)
         self.x = np.array([dart_p, muzzle], float)
         self.xp = self.x.copy()
+        self.acc = 0.0
+        self.prev_muzzle = np.array(muzzle, float)
+        self.prev_dart = None
+        self.xs = None
         self.resize(muzzle)
 
     @property
@@ -140,26 +153,35 @@ class Tether:
     def step(self, dt, muzzle, dart_p=None, dart_v=None):
         """dart_p: the dart's position while it moves by itself (kinematic), else None (the dart
         is node 0, a heavy end of the chain)."""
+        muzzle = np.asarray(muzzle, float)
         self.resize(muzzle)
         rest = self.rest()
         w = np.ones(self.n + 1)
         w[-1] = 0.0                                  # muzzle: pinned
         w[0] = 0.0 if dart_p is not None else 0.1    # the dart is heavier than a link
-        h = dt / self.SUB
-        for _ in range(self.SUB):
-            v = (self.x - self.xp) * 0.99            # air drag
+        h = self.H
+        self.acc = min(self.acc + dt, 0.25)
+        steps = int(self.acc / h)
+        self.acc -= steps * h
+        m0 = self.prev_muzzle if self.prev_muzzle is not None else muzzle
+        d0 = self.prev_dart if (self.prev_dart is not None and dart_p is not None) else dart_p
+        for k in range(steps):
+            f = (k + 1) / steps
+            m = m0 + f * (muzzle - m0)
+            v = (self.x - self.xp) * self.DRAG
             self.xp = self.x.copy()
             self.x = self.x + v + G * h * h
             if dart_p is not None:
-                self.x[0] = dart_p
-                self.xp[0] = dart_p - (dart_v if dart_v is not None else 0.0) * h
-            self.x[-1] = muzzle
-            self.xp[-1] = muzzle
+                dp = d0 + f * (dart_p - d0)
+                self.x[0] = dp
+                self.xp[0] = dp - (dart_v if dart_v is not None else 0.0) * h
+            self.x[-1] = m
+            self.xp[-1] = m
             wet = self.x[:, 2] < 0.0                 # floats: on the surface, with water drag
             if wet.any():
                 self.x[wet, 2] = 0.0
                 self.xp[wet, 2] = 0.0
-                self.xp[wet, :2] = self.x[wet, :2] - 0.7 * (self.x[wet, :2] - self.xp[wet, :2])
+                self.xp[wet, :2] = self.x[wet, :2] - 0.8 * (self.x[wet, :2] - self.xp[wet, :2])
             for _ in range(self.ITER):
                 for par in (0, 1):                   # even, then odd links (Gauss-Seidel-like)
                     i = np.arange(par, self.n, 2)
@@ -167,16 +189,28 @@ class Tether:
                     dist = np.linalg.norm(d, axis=1) + 1e-9
                     wi, wj = w[i], w[i + 1]
                     ws = wi + wj
-                    k = np.where(ws > 0, (dist - rest[i]) / (dist * np.where(ws > 0, ws, 1.0)), 0.0)
-                    corr = d * k[:, None]
+                    k_ = np.where(ws > 0, (dist - rest[i]) / (dist * np.where(ws > 0, ws, 1.0)), 0.0)
+                    corr = d * k_[:, None]
                     self.x[i] += corr * wi[:, None]
                     self.x[i + 1] -= corr * wj[:, None]
             self.x[self.x[:, 2] < 0.0, 2] = 0.0
+        self.prev_muzzle = muzzle.copy()
+        self.prev_dart = None if dart_p is None else np.asarray(dart_p, float).copy()
+        # display copy: low-passed; the ends follow exactly (no lag at the drone or the dart)
+        if self.xs is None or self.xs.shape != self.x.shape:
+            self.xs = self.x.copy()
+        else:
+            a = 1.0 - math.exp(-dt / self.SMOOTH) if dt > 0 else 1.0
+            self.xs += a * (self.x - self.xs)
+            self.xs[-1] = self.x[-1]
+            if dart_p is not None:
+                self.xs[0] = self.x[0]
 
     def poses(self):
         out = []
         for i in range(self.n):
-            a, b = self.x[i], self.x[i + 1]
+            X = self.xs if self.xs is not None and self.xs.shape == self.x.shape else self.x
+            a, b = X[i], X[i + 1]
             d = b - a
             L = float(np.linalg.norm(d))
             if L < 1e-6:
@@ -374,7 +408,7 @@ class Darts:
             elif d.p[2] < 0.03 and np.linalg.norm(tt.x[0] - muzzle) > tt.length - 0.1:
                 tt.length = min(TETHER_MAX, tt.length + 2.0 * dt)  # towed: the spool pays out
             tt.step(dt, muzzle)
-            d.p = tt.x[0].copy()
+            d.p = tt.xs[0].copy()
             if tt.length < 0.3 and np.linalg.norm(d.p - muzzle) < 0.6:
                 self._event('stowed', d, d.p)
                 if self.log:

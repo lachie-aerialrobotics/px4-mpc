@@ -6,6 +6,8 @@ PX4_BIN="${PX4_DIR:-$HOME/px4_ws/PX4-remora-wt}/build/px4_sitl_default/bin"
 
 # MPC launch (SIGINT lets ros2 launch shut its nodes and RViz down cleanly).
 pkill -INT -f "[r]os2 launch px4_mpc" 2>/dev/null
+# run_remora.sh first: its retry loop would otherwise start remora again as its camera goes away
+pkill -f "[s]cripts/run_remora.sh" 2>/dev/null
 pkill -INT -f "[r]os2 launch remora_targeting" 2>/dev/null
 pkill -f "[M]icroXRCEAgent udp4" 2>/dev/null
 pkill -INT -f "[p]x4_mpc/sim_status" 2>/dev/null
